@@ -1,0 +1,289 @@
+"""Session-scoped desktop intent, distinct from parallel chat and episodic recall."""
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+
+from client.launch_intent import parse_launch_goal, resolve_web_search, resolve_web_site
+from client.grounding import has_keypad
+
+if __package__:
+    from .utterance import parse_request
+else:
+    from utterance import parse_request
+
+_ADDRESS = re.compile(r"地址|网址|搜索引擎|address|omnibox|urlbar|locationbar|editandsearch|search or", re.I)
+_BROWSER = re.compile(r"^(?:(?:msedge|chrome|firefox|brave|opera|vivaldi|iexplore|browser)\.exe\b"
+                      r"|(?:safari|google chrome|microsoft edge|firefox|brave browser|arc) \| )", re.I)
+_READ = {"wait", "annotate", "callout", "recall_memory"}
+_POINTER = {"click", "double_click", "right_click"}
+_ARITHMETIC = re.compile(
+    r"(?:请|帮我|给我|算一下|计算一下|计算|算算|算|输入|求|[\s，,])*"
+    r"([0-9]{1,12})\s*(加上?|减去?|乘以?|除以|[+*/×÷-])\s*([0-9]{1,12})"
+    r"(?:等于多少|是多少|等于几|[=？?。！!\s])*"
+)
+
+
+class Reobserve(ValueError):
+    """The proposed desktop action is unsupported by the current evidence."""
+
+
+def simple_expression(text: str) -> tuple[str, str]:
+    m = _ARITHMETIC.fullmatch(text.strip())
+    if not m:
+        return "", ""
+    a, op, b = m.groups()
+    op = {"加": "+", "减": "-", "乘": "*", "×": "*", "除": "/", "÷": "/"}.get(op[0], op)
+    if op == "/" and not int(b):
+        return "", ""
+    x, y = Decimal(a), Decimal(b)
+    value = {"+": x.__add__, "-": x.__sub__, "*": x.__mul__, "/": x.__truediv__}[op](y)
+    return a + op + b, format(value, "f")
+
+
+def search_fields(ctx: dict) -> list[dict]:
+    """Prefer verified document inputs over browser chrome, independent of site."""
+    out = []
+    for c in ctx.get("uia") or []:
+        if c.get("t") not in {"Input", "Combo"} or not c.get("id"):
+            continue
+        label = str(c.get("n", "")) + " " + str(c.get("aid", ""))
+        if _BROWSER.match(ctx.get("foreground_title", "")) and c.get("doc") is not True:
+            continue
+        if not _ADDRESS.search(label) and re.search(r"搜索|搜一搜|查找|search|find", label, re.I):
+            out.append(c)
+    return out
+
+
+def search_term(text: str) -> str:
+    return parse_request(text).query
+
+
+@dataclass
+class DesktopScope:
+    goal: str = ""
+    window: str = ""
+    hwnd: str = ""
+    updated: float = 0.0
+    blocked: bool = False
+
+    def invalidate(self) -> None:
+        self.goal = self.window = self.hwnd = ""
+        self.updated = time.monotonic()
+        self.blocked = False
+
+    def pending_failure(self) -> bool:
+        return False
+
+    def remember(self, goal: str, ctx: dict) -> None:
+        self.goal = goal[:120]
+        self.window = str(ctx.get("foreground_title", ""))[:120]
+        self.hwnd = str(ctx.get("foreground_id") or "")
+        self.updated = time.monotonic()
+        self.blocked = False
+
+    def current(self) -> bool:
+        return bool(self.goal and time.monotonic() - self.updated < 120)
+
+    def changed(self, ctx: dict) -> bool:
+        return False
+
+    def hint(self, scoped: bool) -> str:
+        last = {"previous_task": self.goal, "observed_window": self.window} if self.current() else {}
+        return json.dumps({**last, "prefer_in_current_view": scoped}, ensure_ascii=False)
+
+
+def plan_action(action: dict, *, done: bool = False, speak: str = "") -> dict:
+    return {"addressed": True, "sensitive": False, "done": done, "speak": speak, "actions": [action]}
+
+
+def local_step(text: str, ctx: dict, launched: bool, scoped: bool) -> dict | None:
+    if not launched:
+        ws = resolve_web_search(text)
+        if ws is not None:
+            site_label, q, url, has_followup = ws
+            return plan_action(
+                {"act": "open_app", "app": url, "label": f"{site_label}搜索:{q[:16]}"},
+                done=not has_followup,
+                speak=f"已打开{site_label}搜索{q[:12]}。" if not has_followup else "",
+            )
+    app, tail = parse_launch_goal(text)
+    if app and not launched:
+        if re.search(r"(?:设置|settings)$", app, re.I):
+            return plan_action(
+                {"act": "system_op", "op": "settings", "value": app, "label": f"打开{app}"},
+                done=not tail,
+                speak=f"已打开{app}。" if not tail else "",
+            )
+        site_url = resolve_web_site(app)
+        if site_url:
+            return plan_action(
+                {"act": "open_app", "app": site_url, "label": f"打开{app}"},
+                done=not tail,
+                speak=f"已打开{app}。" if not tail else "",
+            )
+        return plan_action({"act": "open_app", "app": app, "label": f"打开{app}"},
+                           done=not tail, speak=f"已请求打开{app}。" if not tail else "")
+    task = tail if launched and tail else text
+    expr, _ = simple_expression(task)
+    if has_keypad(ctx):
+        if expr:
+            return plan_action({"act": "keypad", "text": expr, "label": "输入算式"},
+                               done=True, speak=f"已输入{expr}。")
+        # Unknown speech between two operands is not permission to guess a key.
+        if re.fullmatch(r"(?:请|帮我|给我|算一下|计算一下|计算|算算|算|求|[\s，,])*"
+                        r"\d{1,12}\s*[^0-9\s]{1,4}\s*\d{1,12}[？?。！!\s]*", task):
+            return {"addressed": True, "sensitive": False, "done": True, "actions": [],
+                    "speak": "这条算式没听清，请再说一遍数字和运算符。"}
+    term = search_term(task)
+    candidates = search_fields(ctx)
+    if (scoped and term and len(candidates) == 1 and len(term) <= 160
+            and not re.search(r"[\n\r，,；;]|然后|接着|并且|再点|再打开|并打开|并播放|and then", term, re.I)):
+        c = candidates[0]
+        return {"addressed": True, "done": True, "sensitive": False,
+                "speak": f"已在当前页面搜索{term[:12]}。", "actions": [
+            {"act": "click", "target_id": c["id"], "label": "选择搜索框"},
+            {"act": "type", "click_first": False, "text": term, "clear": True,
+             "press_enter": True, "label": "在当前页面搜索"},
+        ]}
+    return None
+
+
+_ACCEL_SUFFIX_RE = re.compile(r"\s*\(&?[a-z0-9]\)\s*", re.I)
+
+# High-risk / state-transition hotkeys that open modal dialogs, save/overwrite, close, or delete.
+# Never allow speculative actions after them in the same batch without a fresh screen + UIA observation.
+_HIGH_RISK_HOTKEYS: set[frozenset[str]] = {
+    frozenset({"ctrl", "s"}),
+    frozenset({"ctrl", "shift", "s"}),
+    frozenset({"cmd", "s"}),
+    frozenset({"cmd", "shift", "s"}),
+    frozenset({"f12"}),
+    frozenset({"ctrl", "o"}),
+    frozenset({"cmd", "o"}),
+    frozenset({"ctrl", "w"}),
+    frozenset({"cmd", "w"}),
+    frozenset({"alt", "f4"}),
+    frozenset({"cmd", "q"}),
+    frozenset({"delete"}),
+    frozenset({"shift", "delete"}),
+}
+
+_SAVE_HOTKEYS: set[frozenset[str]] = {
+    frozenset({"ctrl", "s"}),
+    frozenset({"ctrl", "shift", "s"}),
+    frozenset({"cmd", "s"}),
+    frozenset({"cmd", "shift", "s"}),
+    frozenset({"f12"}),
+}
+
+
+def normalize_uia_label(label: str) -> str:
+    """Normalize a UIA control name by stripping Win32 accelerator hints like '(S)', '(&S)', '&', and trailing colons."""
+    s = _ACCEL_SUFFIX_RE.sub("", (label or ""))
+    s = s.replace("&", "").rstrip(":：").strip().lower()
+    return " ".join(s.split())
+
+
+def is_high_risk_transition_action(action: dict) -> bool:
+    """True for save/open/close/delete actions that MUST force a post-action re-observe barrier."""
+    act = str(action.get("act", "")).lower()
+    if act == "hotkey":
+        ks = frozenset(str(k).strip().lower() for k in (action.get("keys") or []) if str(k).strip())
+        return ks in _HIGH_RISK_HOTKEYS
+    if act == "window_op" and str(action.get("op", "")).strip().lower() == "close":
+        return True
+    return False
+
+
+def is_save_trigger_action(action: dict) -> bool:
+    """True when the action invokes a Save / Save As shortcut."""
+    if str(action.get("act", "")).lower() != "hotkey":
+        return False
+    ks = frozenset(str(k).strip().lower() for k in (action.get("keys") or []) if str(k).strip())
+    return ks in _SAVE_HOTKEYS
+
+
+def _unique_uia_by_name(label: str, controls: list[dict]) -> dict | None:
+    """Find a unique UIA control matching `label` (exact first, then accelerator-normalized e.g. 保存(S) <-> 保存)."""
+    raw = " ".join((label or "").strip().lower().split())
+    if not raw:
+        return None
+    exact = [c for c in controls if " ".join(str(c.get("n") or "").strip().lower().split()) == raw]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    norm = normalize_uia_label(label)
+    if not norm:
+        return None
+    matches = [c for c in controls if normalize_uia_label(str(c.get("n") or "")) == norm]
+    return matches[0] if len(matches) == 1 else None
+
+
+def bind_actions(actions: list[dict], ctx: dict, scoped: bool, *, keypad: str = "") -> list[dict]:
+    """Bind compact model target_ids & unique UIA control names to exact observed coordinates."""
+    controls = (ctx.get("uia") or [])[:60]
+    by_id = {str(c["id"]): c for c in controls if c.get("id")}
+    bound = []
+    selected = None
+    for raw in actions:
+        action = {k: v for k, v in raw.items() if not k.startswith("_")}
+        act = action["act"] = str(action.get("act", "")).lower()
+        if "target_id" in action:
+            ident = str(action["target_id"]).lstrip("#")
+            if ident.isdigit() and 0 < int(ident) <= len(controls):
+                ident = str(controls[int(ident) - 1].get("id", ""))
+            c = by_id.get(ident)
+            if c and act == "click" and ident.startswith("u"):
+                action.update(target_id=ident, x=c["x"], y=c["y"])
+                selected = c if c.get("t") in {"Input", "Combo"} else None
+            elif c and act in ("annotate", "callout") and c.get("bbox"):
+                action.setdefault("x", c["x"])
+                action.setdefault("y", c["y"])
+                action.setdefault("bbox", list(c["bbox"]))
+                action.pop("target_id", None)
+            else:
+                # Gracefully fall back to visual (x, y) if provided instead of blocking execution
+                action.pop("target_id", None)
+                selected = None
+        elif act in _POINTER and action.get("label"):
+            # Unique-name UIA snapping: if model named an exact unique UIA control near its guessed (x, y),
+            # snap to the exact observed control center so small pixel errors never miss the button.
+            c = _unique_uia_by_name(str(action["label"]), controls)
+            if c and isinstance(c.get("x"), int) and isinstance(c.get("y"), int):
+                gx, gy = action.get("x"), action.get("y")
+                close = (
+                    type(gx) is not int or type(gy) is not int
+                    or max(abs(gx - c["x"]), abs(gy - c["y"])) <= 140
+                )
+                if close:
+                    action["x"], action["y"] = c["x"], c["y"]
+                    if act == "click" and str(c.get("id", "")).startswith("u"):
+                        action["target_id"] = str(c["id"])
+                        selected = c if c.get("t") in {"Input", "Combo"} else None
+        elif act in ("annotate", "callout") and not ({"x1", "y1", "x2", "y2"} <= action.keys() or action.get("bbox")):
+            c = _unique_uia_by_name(str(action.get("label") or action.get("title") or ""), controls)
+            if c and isinstance(c.get("bbox"), list) and len(c["bbox"]) == 4:
+                gx, gy = action.get("x"), action.get("y")
+                if type(gx) is not int or type(gy) is not int or max(abs(gx - c["x"]), abs(gy - c["y"])) <= 150:
+                    action["x"], action["y"] = c["x"], c["y"]
+                    action["bbox"] = list(c["bbox"])
+        elif act == "type" and selected and not action.get("click_first", True):
+            action["_focus_id"] = selected["id"]
+        elif act not in _READ:
+            selected = None
+        if act == "keypad" and (not keypad or action.get("text") != keypad or not has_keypad(ctx)):
+            raise Reobserve("当前窗口没有可确认的数字键盘。")
+        if act in _POINTER or (act == "type" and action.get("click_first", True)):
+            if any(type(action.get(k)) is not int or not 0 <= action[k] <= 1000 for k in ("x", "y")):
+                continue
+        if ctx.get("platform") == "macOS":
+            action["_foreground_id"] = ctx.get("foreground_id", "0")
+        bound.append(action)
+        if act in ("open_app", "focus_window") or is_high_risk_transition_action(action):
+            break
+    return bound

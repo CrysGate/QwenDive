@@ -1,1 +1,126 @@
-# QwenDive
+<h1 align="center"><img src="assets/hero.svg" width="100%" alt="QwenDive · 千跃"></h1>
+
+<p align="center">
+  <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8"><img src="assets/model-weights.svg" height="24" alt="Hugging Face · Qwen4-35B-A3B-FP8"></a>
+  <img src="assets/lang-en-active.svg" height="24" alt="English">
+  <a href="README_zh.md"><img src="assets/lang-zh.svg" height="24" alt="简体中文"></a>
+</p>
+
+**QwenDive is a Windows copilot you can interrupt.** Press `Alt+D`, circle a button, and ask what it does. QwenDive shows an explanation beside it. While a task runs, you can correct the target, say stop, or queue the next step.
+
+| Advantage | How it works |
+| --- | --- |
+| Talk while it works | On-device recognition keeps listening in Chinese and English with mid-sentence partial prefill, auto-scaling up to 8 parallel inference lanes (`QWENDIVE_MAX_LANES`), and shared cross-lane context (`SharedDuplexContext`), so you can ask new questions while another task acts or streams. |
+| Windows power-user OS interface | High-level semantic primitives (`click_text` via built-in Windows WinRT OCR, `window_op`, `browser_op`, `system_op` / `ms-settings:*`), local Start Menu app discovery, dynamic per-app Windows skill playbooks, Alt+Tab-grade foreground activation, and UIPI detection with one-click UAC elevation — teaching unmodified open-weight VLMs to operate Windows reliably. |
+| Skip the model for everyday actions | Windows handles shortcuts such as opening local apps/websites, Calculator keypad entry, volume, settings URIs, and scrolling locally. |
+| Point to a control | Qwen4 combines 1080p video with the Windows UI Automation tree and native WinRT OCR word-span grounding. Video and control use separate WSS connections on one TCP port, 8151. |
+| Continuous input & drag | Bounded keyboard/mouse holds, smooth drag, and relative mouse motion with automatic focus-loss, timeout, and emergency key release. |
+
+**Feedback & regression harness** Right-click the orb or tray icon and open *Local Feedback* to record failures or spoken corrections, inspect recurring issue categories, and export sanitized drafts without raw user payloads. See [docs/DESKTOP_FEEDBACK_zh.md](docs/DESKTOP_FEEDBACK_zh.md).
+
+**Privacy** The client starts asleep in the tray. When awake, it streams the screen to your gateway. Microphone audio stays on your PC. Model requests include transcripts, window and control details, speaker scores, and a summary of recent activity.
+
+[Callout preview](assets/callout_preview.png) · [Architecture and benchmarks (Chinese)](docs/ARCHITECTURE.md) · [Multi-lane full-duplex](docs/FULL_DUPLEX.md) · [Timed & relative input](docs/INPUT.md) · [MIT license](LICENSE)
+
+## What's New in v0.4.0
+
+- **Built-in PyQt5 Visual Settings Center (Zero-Manual `.env`, Issue #5)**: adds `client/settings_ui.py`, zero-dependency lossless `.env` manager `client/env_config.py`, and one-click `client/open_settings.bat` (also accessible from tray menu, floating orb menu, and console toolbar) with 3 one-click presets (DashScope Bailian zero-GPU, OpenAI-compatible, remote GPU server), inline pre-save validation, masked secrets & random token generator, async live connectivity probing, comment-preserving atomic writes, and live client hot-reload.
+- **Pluggable Edge ASR / VAD Backends (PR #12, closes Issue #8)**: decouples on-device voice front-end into `client/asr_backends.py` and `client/vad_backends.py`, switching via `.env` across `sherpa` (default zero-VRAM offline), `faster-whisper`, `qwen3-asr` (0.6B/1.7B), `cloud` (OpenAI/DashScope `/audio/transcriptions` reusing `QWENDIVE_API_KEY`), and reserved `funasr`/`firered` slots, plus pluggable `silero`/`energy` VAD.
+- **Server-Side Neural TTS Playback Fix (PR #11, closes Issue #10)**: wires `tts_audio` (WAV/MP3) decoding and barge-in-safe playback in `client/qwendive_app.py` and initializes `DualStreamingTTS()` in CPU gateway mode for opt-in `QWENDIVE_TTS_ENGINE=local|edge` while keeping instant offline `client_sapi` as default.
+- **macOS Apple Silicon Accuracy & Local MLX/OpenAI VLM Upgrade (PR #13 & PR #14)**: lets `--local` reuse existing oMLX / `mlx-vlm` / LM Studio endpoints with configurable screenshot downscaling (`QWENDIVE_LOCAL_IMAGE_MAX_SIDE=1280`, ~2.7x faster TTFT) and single-GPU serialization; fixes the ~13% 16:10 MacBook `ScreenCaptureKit` pillarbox horizontal click drift, adds batched AX inspection + Chromium/Electron AX wake-up, DOM-first pure-text fast path, and Retina ROI Vision OCR snapping. **235 automated tests (including 19 macOS local/accuracy tests) passing.**
+
+> Previous release highlights: v0.3.1 (Save-As & Long-Horizon Reliability, macOS Local Mode & Ubuntu X11 Client) · v0.3.0 (Zero-GPU Cloud APIs, BBox Circles & Self-Verification) · v0.2.0 (Auto-8-Lane Full-Duplex & Windows OS Interface).
+
+## Performance
+
+In project tests, transcription took **80–240 ms** on a Windows laptop CPU. A warm 1080p planning step took **550–1,100 ms** on two 48 GB RTX 4090 GPUs. These are per-stage measurements. Network and task complexity also affect response time.
+
+## Quick start
+
+Clone the repository on both machines and run the following steps from the project root with Python 3.10–3.12.
+
+### Linux server
+
+Install a Qwen4-compatible vLLM separately. The launcher loads weights from [Hugging Face](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) by default. Set `MODEL_PATH` to use a local copy.
+
+```bash
+cp .env.example .env
+# Set a strong random QWENDIVE_TOKEN in .env
+pip install -r requirements-server.txt
+./server/scripts/serve_qwen4_vlm.sh 0,1 8145 2 32768
+# Start the gateway in a second terminal from the repository root
+./server/scripts/start_gateway.sh 8151 0.0.0.0
+```
+
+### Windows 10 / 11 · PowerShell
+
+```powershell
+Copy-Item .env.example .env
+# In .env, replace YOUR_SERVER_HOST and set the same QWENDIVE_TOKEN
+pip install -r requirements-client.txt
+winget install Gyan.FFmpeg
+python scripts/download_models.py
+.\client\start_qwendive.bat
+```
+
+Click the tray icon to wake or sleep. Right-click for listening and approval settings; prefer not to edit `.env` by hand? Double-click `.\client\open_settings.bat` (or open **⚙️ Visual Settings Center** from the tray menu / console / `python -m client.settings_ui`) to pick presets, validate fields, and test connectivity cleanly. Press `Esc` to clear annotations or stop an action, or move the pointer to the top-left corner to stop.
+
+### Zero-GPU Quick Start · Cloud API (Alibaba Cloud Bailian / DashScope & OpenAI-Compatible)
+
+No GPU server? Point `.env` directly to DashScope (`qwen3.8-flash`, `qwen3-vl-plus`) or any OpenAI-compatible vision API and run everything on a single Windows machine:
+
+```powershell
+copy .env.example .env
+# In .env, set:
+#   QWENDIVE_SERVER=ws://127.0.0.1:8151/ws/skydive-native
+#   QWENDIVE_VLLM_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+#   QWENDIVE_VLLM_MODEL=qwen3.8-flash
+#   QWENDIVE_API_KEY=sk-your-dashscope-api-key
+pip install -r requirements-client.txt -r requirements-server.txt
+python scripts/download_models.py
+.\server\scripts\start_gateway_win.bat   # Start local 0-GPU gateway
+.\client\start_qwendive.bat              # Start tray client
+```
+
+### Pluggable Edge ASR / VAD Backends (`.env` switch, no code change)
+
+The Windows client voice front-end used to be hard-wired to SenseVoice-Small int8 + Silero VAD.
+It is now a pluggable backend layer (issue #8), switched entirely through `.env`:
+
+| `QWENDIVE_ASR_BACKEND` | Engine | Hardware | Notes |
+|---|---|---|---|
+| `sherpa` (default) | SenseVoice-Small int8 (sherpa-onnx) | CPU, zero VRAM | ~40-140 ms/utterance, pure offline; keeps the `TECH_HOMOPHONE_MAP` homophone fixes as its private crutch |
+| `faster-whisper` | faster-whisper `large-v3` (default) | CPU int8 or GPU fp16 | `QWENDIVE_WHISPER_MODEL_DIR` for a local snapshot; weights auto-download otherwise |
+| `qwen3-asr` | Qwen3-ASR-0.6B / 1.7B | GPU (bf16) | Best Zh/En code-switching & tech vocabulary; needs isolated `pip install -U qwen-asr` env + weights (`huggingface-cli` / ModelScope, see `scripts/download_models.py` output) |
+| `cloud` | OpenAI-compatible `/audio/transcriptions` (DashScope included) | none | Reuses `QWENDIVE_API_KEY`; zero-GPU users get high-accuracy ASR instantly |
+| `funasr` / `firered` | Fun-ASR-Nano / FireRedASR2 | — | Reserved slots: code path + docs, weights not bundled yet |
+
+```powershell
+# Example: Qwen3-ASR on a local GPU
+# .env:
+#   QWENDIVE_ASR_BACKEND=qwen3-asr
+#   QWENDIVE_QWEN3_ASR_MODEL_DIR=client/models/Qwen3-ASR-1.7B
+#   QWENDIVE_QWEN3_ASR_DEVICE=cuda:0
+python scripts/asr_backend_smoke.py --backend qwen3-asr --audio some_sample.wav   # verify before use
+```
+
+VAD is decoupled the same way: `QWENDIVE_VAD_BACKEND=silero` (default, 280 ms-class low latency,
+tunable via `QWENDIVE_VAD_THRESHOLD` / `QWENDIVE_VAD_MIN_SILENCE`) or `energy` (dependency-free
+RMS fallback). The adaptive voiceprint lock and AED gating work with every ASR backend.
+
+### macOS 14+ · Apple Silicon (experimental)
+
+```bash
+cp .env.example .env
+# In .env, replace YOUR_SERVER_HOST and set the same QWENDIVE_TOKEN
+pip install -r requirements-macos.txt
+python scripts/download_models.py
+bash macos/qt/build.sh --native-only
+python -m client.qwendive_app
+```
+
+The interface and voice flow match the Windows client. On first use, tick 仅画圈指路 (point only, no control) before waking it. See the [macOS guide](macos/qt/README.md) for permissions, differences and packaging.
+
+## Acknowledgments
+
+Qwen · vLLM · XGrammar · sherpa-onnx · SenseVoice · Silero VAD · 3D-Speaker · OpenAI Skydive · MiniSkydive · OpenSkydive · FlashCUA · Agent S2 · StructAgent

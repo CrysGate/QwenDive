@@ -1,0 +1,3601 @@
+"""QwenDive (千跃) v1.0 — Full-Duplex Edge-Speech + Vision + UIA Desktop Co-Pilot powered by Qwen4-35B.
+
+All 6 Architectural Pillars Integrated:
+  [P0.1] On-Device Streaming SenseVoice-Small int8 + Silero VAD v5 (~20-45 ms CPU, 0 KB/s voice WAN, native AED/SER!)
+  [P0.2] Zero-LLM Local Everyday Shortcuts (<20 ms local OS actions without touching WAN/35B)
+  [P1.1] 5-Second Personal Voiceprint Lock (CAM++ 3D-Speaker ONNX, ~15 ms CPU, blocks strangers/TV/roommates!)
+  [P1.2] Vision + Windows Native UI Automation (UIA) Control Tree Fusion (exact clickable coordinates!)
+  [P2.1] Fast Mode vs Planning Mode + Non-Blocking Background Sub-Tasks (safe local Shell/CLI!)
+  [P2.2] Bidirectional User-and-Agent Screen Draw Mode (Alt+D draw red ink -> composite onto frame -> Qwen4!)
+  [P2.3] Persistent Local SQLite Episodic Computer Memory (~/.qwendive/memory.db, time-range & keyword recall!)
+  + Privacy-First Tray Standby Default (OS mic handle CLOSED & ffmpeg OFF until woken) + Zero-Drift 1:1 Skydive UI!
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import ctypes
+import ctypes.wintypes as wt
+import glob
+import io
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = not IS_WIN and not IS_MAC
+# Start the Mac launcher before importing modules that open per-user storage.
+if __name__ == "__main__" and IS_MAC:
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from macos.qt.launch import main as launch
+    launch()
+    raise SystemExit
+
+import numpy as np
+import sounddevice as sd
+import websockets
+from PIL import Image, ImageDraw, ImageGrab
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+# Support launching directly (`python qwendive_app.py`) or as module (`python -m client.qwendive_app`)
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+# Apply --models-dir / --max-lanes BEFORE importing config/edge_audio (critical for UAC elevated relaunch!)
+for _i, _arg in enumerate(sys.argv[1:], 1):
+    if _arg == "--models-dir" and _i + 1 < len(sys.argv):
+        os.environ["QWENDIVE_MODELS_DIR"] = sys.argv[_i + 1]
+    elif _arg.startswith("--models-dir="):
+        os.environ["QWENDIVE_MODELS_DIR"] = _arg.split("=", 1)[1]
+    elif _arg == "--max-lanes" and _i + 1 < len(sys.argv):
+        os.environ["QWENDIVE_MAX_LANES"] = sys.argv[_i + 1]
+    elif _arg.startswith("--max-lanes="):
+        os.environ["QWENDIVE_MAX_LANES"] = _arg.split("=", 1)[1]
+
+# Under pythonw.exe (e.g. UAC elevated launch), sys.stdout/stderr are None — redirect safely to ~/.qwendive/client.log
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log_dir = Path.home() / ".qwendive"
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        _log_f = open(_log_dir / "client.log", "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = _log_f
+        if sys.stderr is None:
+            sys.stderr = _log_f
+    except Exception:
+        pass
+
+from gestures import GESTURES, MAX_BATCH_MS, MAX_COORD, Gestures, duration_ms
+from edge_audio import EdgeTranscript, LocalSenseVoiceEngine, LocalSileroVAD
+from vad_backends import create_vad_backend
+from local_shortcuts import launch_known_app, launch_local_app, prewarm_app_catalog, try_execute_local_shortcut, parse_open_request
+from feedback import FeedbackStore, feedback_signal, command_after_feedback
+from feedback_ui import FeedbackDialog
+from env_config import GATEWAY_ONLY_KEYS
+from settings_ui import SettingsDialog
+from stop_intent import is_stop_intent
+from memory_store import LocalMemoryStore
+from subtask_runner import BackgroundSubtaskRunner
+from uia_inspector import extract_foreground_uia, click_uia_target, match_uia_by_text, normalize_control_text, verify_uia_focus
+from grounding import has_keypad
+from win_ocr import WIN_OCR
+from win_os_interface import (
+    check_file_artifact,
+    execute_browser_op,
+    execute_system_op,
+    execute_window_op,
+    expand_dialog_path_text,
+)
+
+# ---- 64-Bit Safe Win32 DPI-Aware + Screen Exclusion + Fast BitBlt + Direct Unicode Input ----
+if IS_MAC:
+    import mac_desktop as mac
+    from mac_desktop import user32
+elif IS_LINUX:
+    import linux_x11 as _lx
+    user32 = None
+    gdi32 = None
+    kernel32 = None
+else:
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+if user32 is not None:
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_ABSOLUTE = 0x8000
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+VK_MAP: dict[str, int] = {
+    "backspace": 0x08, "bs": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "shift": 0x10, "ctrl": 0x11, "control": 0x11, "alt": 0x12, "menu": 0x12,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20, "pageup": 0x21, "pagedown": 0x22,
+    "end": 0x23, "home": 0x24, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "delete": 0x2E, "del": 0x2E, "win": 0x5B, "lwin": 0x5B, "super": 0x5B, "cmd": 0x5B,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
+    "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+}
+for _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+    VK_MAP[_c] = ord(_c.upper())
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+        ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+        ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("union", _INPUT_UNION)]
+
+
+def exclude_hwnd_from_capture(hwnd: int) -> None:
+    try:
+        user32.SetWindowDisplayAffinity(wt.HWND(hwnd), wt.DWORD(WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        pass
+
+
+def get_screen_size() -> tuple[int, int]:
+    return int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+
+
+def get_cursor_pos() -> tuple[int, int]:
+    pt = wt.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def is_failsafe_corner() -> bool:
+    x, y = get_cursor_pos()
+    return x <= 4 and y <= 4
+
+
+def _get_proc_name_for_hwnd(hwnd: int) -> str:
+    try:
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            sz = wt.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                return os.path.basename(buf.value)
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def _same_process_foreground(hwnd: int) -> bool:
+    fg = int(user32.GetForegroundWindow() or 0)
+    if not fg:
+        return False
+    if fg == hwnd:
+        return True
+    p1, p2 = wt.DWORD(0), wt.DWORD(0)
+    user32.GetWindowThreadProcessId(wt.HWND(fg), ctypes.byref(p1))
+    user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(p2))
+    if p1.value and p1.value == p2.value:
+        return True
+    # Multi-process apps (Edge/Chrome/Electron/UWP) may foreground another window of the same executable
+    n1 = _get_proc_name_for_hwnd(fg).lower()
+    n2 = _get_proc_name_for_hwnd(hwnd).lower()
+    return bool(n1 and n1 == n2)
+
+
+def _activate_hwnd(hwnd: int) -> bool:
+    """Reliably bring a window to foreground on Windows 10/11 even from a background tray/overlay process."""
+    if not hwnd:
+        return False
+    SW_RESTORE = 9
+    try:
+        if user32.IsIconic(wt.HWND(hwnd)):
+            user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
+        try:
+            user32.AllowSetForegroundWindow(wt.DWORD(0xFFFFFFFF))  # ASFW_ANY
+        except Exception:
+            pass
+        # Pass 1: Windows built-in Alt-Tab switcher + SetForegroundWindow
+        try:
+            user32.SwitchToThisWindow(wt.HWND(hwnd), True)
+        except Exception:
+            pass
+        user32.BringWindowToTop(wt.HWND(hwnd))
+        user32.SetForegroundWindow(wt.HWND(hwnd))
+        if _same_process_foreground(hwnd):
+            return True
+
+        # Pass 2: Unlock Windows Foreground Lock via harmless Alt tap + AttachThreadInput
+        try:
+            _send_vk(0x12, up=False)  # VK_MENU (Alt)
+            _send_vk(0x12, up=True)
+        except Exception:
+            pass
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(wt.HWND(fg), None) if fg else 0
+        tgt_tid = user32.GetWindowThreadProcessId(wt.HWND(hwnd), None)
+        attached_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+        attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            if user32.IsIconic(wt.HWND(hwnd)):
+                user32.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
+            user32.BringWindowToTop(wt.HWND(hwnd))
+            user32.SetForegroundWindow(wt.HWND(hwnd))
+        finally:
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            if attached_tgt:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        time.sleep(0.05)
+        return _same_process_foreground(hwnd)
+    except Exception:
+        return False
+
+
+def focus_open_window(query: str, *, exact: bool = False) -> tuple[bool, str]:
+    """Bring ANY already-open/minimized Windows desktop app to foreground in ~5 ms by process name OR title!"""
+    q = (query or "").strip().lower()
+    if not q:
+        return False, "空窗口名"
+    # Normalize common aliases / ASR spellings
+    q_norm = re.sub(r"[\s\-_\.]+", "", q)
+    alias_map = {
+        "antigravity": ("antigravity",),
+        "安gravity": ("antigravity",),
+        "edge": ("msedge", "edge"),
+        "浏览器": ("msedge", "chrome"),
+        "chrome": ("chrome",),
+        "vscode": ("code", "visual studio code"),
+        "记事本": ("notepad",),
+        "计算器": ("calculator", "calc"),
+        "微信": ("wechat", "weixin"),
+        "终端": ("windowsterminal", "powershell", "cmd"),
+    }
+    needles = alias_map.get(q_norm, (q, q_norm))
+
+    matches: list[tuple[int, int, str]] = []
+    cur_fg = int(user32.GetForegroundWindow() or 0)
+    dwmapi = getattr(ctypes, "windll", None)
+    dwmapi = getattr(dwmapi, "dwmapi", None) if dwmapi else None
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        # Skip tool windows (WS_EX_TOOLWINDOW=0x80) and DWM-cloaked background UWP/WebView windows (same filter as Alt+Tab!)
+        try:
+            if user32.GetWindowLongW(hwnd, -20) & 0x00000080:
+                return True
+            if dwmapi is not None:
+                cloaked = wt.DWORD(0)
+                if dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                    return True
+        except Exception:
+            pass
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n < 1 or n > 200:
+            return True
+        # Skip tiny hidden/helper windows (1x1 Chromium/Qt/Electron message windows) unless iconic (minimized)
+        if not user32.IsIconic(hwnd):
+            rc = wt.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                if (rc.right - rc.left) < 120 or (rc.bottom - rc.top) < 80:
+                    return True
+        b = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, b, n + 1)
+        title = b.value.strip()
+        if not title or "QwenDive" in title or title in ("Program Manager", "Default IME"):
+            return True
+        pname = _get_proc_name_for_hwnd(hwnd)
+        p_low = re.sub(r"[\s\-_\.]+", "", pname.lower())
+        if "webview2" in p_low:
+            return True
+        t_low = re.sub(r"[\s\-_\.]+", "", title.lower())
+        for nd in needles:
+            nd_c = re.sub(r"[\s\-_\.]+", "", nd.lower())
+            if exact and nd_c not in (p_low.removesuffix("exe"), t_low):
+                continue
+            if nd_c and (nd_c in p_low or nd_c in t_low):
+                # Prefer exact exe match (+3), already-foreground (+2), and process match (+2) over title match (+1)
+                exact_exe = 3 if p_low.removesuffix("exe") == nd_c else (2 if nd_c in p_low else 1)
+                score = exact_exe + (2 if int(hwnd) == cur_fg else 0)
+                matches.append((score, int(hwnd), f"{pname} | {title[:40]}"))
+                break
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+
+    if not matches:
+        return False, f"未找到已打开窗口:{query}"
+    matches.sort(key=lambda x: x[0], reverse=True)
+    last_hwnd = matches[0][1]
+    try:
+        for _, hwnd, desc in matches[:4]:
+            last_hwnd = hwnd
+            if _activate_hwnd(hwnd):
+                return True, desc
+        if is_uipi_blocked(last_hwnd):
+            return False, "目标窗口以管理员权限运行，请点托盘「以管理员身份重启」后再切换"
+        return False, "窗口未切换到前台"
+    except Exception as e:
+        return False, f"切换窗口失败:{e}"
+
+
+def get_window_context(include_uia: bool = False) -> dict[str, Any]:
+    sw, sh = get_screen_size()
+    fg_hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(fg_hwnd, buf, 256)
+    fg_proc = _get_proc_name_for_hwnd(int(fg_hwnd))
+    fg_title = buf.value.strip()
+    if fg_proc:
+        fg_title = f"{fg_proc} | {fg_title}"
+
+    wins: list[str] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if user32.IsWindowVisible(hwnd):
+            n = user32.GetWindowTextLengthW(hwnd)
+            if 1 <= n < 140:
+                b = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, b, n + 1)
+                t = b.value.strip()
+                if t and "QwenDive" not in t and "SkyQwen4" not in t and t not in ("Program Manager", "Default IME"):
+                    pn = _get_proc_name_for_hwnd(int(hwnd))
+                    entry = f"{pn} | {t[:56]}" if pn else t[:64]
+                    if entry not in wins:
+                        wins.append(entry)
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    cx, cy = get_cursor_pos()
+    ctx: dict[str, Any] = {
+        "screen_w": sw,
+        "screen_h": sh,
+        "foreground_title": fg_title,
+        "foreground_id": str(fg_hwnd),
+        "client_is_admin": is_client_admin(),
+        "uipi_blocked": is_uipi_blocked(int(fg_hwnd) if isinstance(fg_hwnd, int) else 0),
+        "open_windows": wins[:14],
+        "cursor_xy": [cx, cy],
+    }
+    if include_uia:
+        ctx["uia"] = extract_foreground_uia(max_elements=60, time_budget_ms=150.0, expected_hwnd=fg_hwnd)
+    return ctx
+
+
+def _inject(count: int, inputs: Any) -> None:
+    sent = user32.SendInput(count, inputs, ctypes.sizeof(INPUT))
+    if sent != count:
+        admin = is_client_admin()
+        raise OSError(f"SendInput {sent}/{count}，客户端管理员权限={admin}。请检查目标窗口权限及输入限制。")
+
+
+if IS_WIN:
+    _k32_err = ctypes.WinDLL("kernel32", use_last_error=True)
+    _adv32_err = ctypes.WinDLL("advapi32", use_last_error=True)
+
+
+def is_client_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def is_uipi_blocked(hwnd: Any) -> bool:
+    """Detect Windows UIPI privilege boundary (non-admin client targeting an elevated window)."""
+    if not isinstance(hwnd, int) or hwnd <= 0 or is_client_admin():
+        return False
+    pid = wt.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+    except Exception:
+        return False
+    if not pid.value or pid.value == os.getpid():
+        return False
+    hproc = _k32_err.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not hproc:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+    try:
+        tok = wt.HANDLE()
+        if not _adv32_err.OpenProcessToken(hproc, 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+            return ctypes.get_last_error() == 5
+        try:
+            elev = wt.DWORD(0)
+            sz = wt.DWORD(0)
+            if _adv32_err.GetTokenInformation(tok, 20, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(sz)):
+                return bool(elev.value)
+            return False
+        finally:
+            _k32_err.CloseHandle(tok)
+    finally:
+        _k32_err.CloseHandle(hproc)
+
+
+def _target_hwnd_for_point(px: int, py: int) -> int:
+    try:
+        hit = user32.WindowFromPoint(wt.POINT(int(px), int(py)))
+        if isinstance(hit, int) and hit > 0:
+            root = user32.GetAncestor(wt.HWND(hit), 2)  # GA_ROOT
+            return int(root) if isinstance(root, int) and root > 0 else int(hit)
+    except Exception:
+        pass
+    fg = user32.GetForegroundWindow()
+    return int(fg) if isinstance(fg, int) else 0
+
+
+def _click_mouse(
+    button: str = "left",
+    *,
+    hold_s: float = 0.042,
+    settle_s: float = 0.025,
+    check: Callable[[], None] | None = None,
+) -> None:
+    """Send a frame-safe physical mouse click (hover settle + >2-frame press hold for Qt/CEF/DirectUI/Game UIs)."""
+    if settle_s > 0:
+        time.sleep(settle_s)
+    if check:
+        check()
+    _button(button, False)
+    try:
+        time.sleep(hold_s)
+    finally:
+        _button(button, True)
+
+
+def _send_mouse(flags: int, abs_x: int = 0, abs_y: int = 0, data: int = 0) -> None:
+    inp = INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(abs_x, abs_y, data, flags, 0, 0)))
+    _inject(1, ctypes.byref(inp))
+
+
+def _send_vk(vk: int, up: bool = False) -> None:
+    inp = INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, 0)))
+    _inject(1, ctypes.byref(inp))
+
+
+def type_unicode_direct(text: str, check: Callable[[], None] | None = None) -> None:
+    batch: list[INPUT] = []
+
+    def _flush() -> None:
+        if not batch:
+            return
+        arr = (INPUT * len(batch))(*batch)
+        _inject(len(batch), arr)
+        batch.clear()
+        time.sleep(0.004)
+
+    for ch in text:
+        if check and not batch:
+            check()
+        if ch == "\n":
+            _flush()
+            _send_vk(0x0D, up=False)
+            _send_vk(0x0D, up=True)
+            time.sleep(0.006)
+            continue
+        code = ord(ch)
+        if code <= 0xFFFF:
+            batch.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0))))
+            batch.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0))))
+            if len(batch) >= 32:
+                _flush()
+    _flush()
+
+
+def move_cursor_smooth(tx: int, ty: int, steps: int = 5) -> None:
+    sx, sy = get_cursor_pos()
+    sw, sh = get_screen_size()
+    for i in range(1, steps + 1):
+        if is_failsafe_corner():
+            raise RuntimeError("已急停 (鼠标移至左上角)")
+        px = int(sx + (tx - sx) * (i / steps))
+        py = int(sy + (ty - sy) * (i / steps))
+        nx = int(px * 65535 / max(1, sw - 1))
+        ny = int(py * 65535 / max(1, sh - 1))
+        _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny)
+        time.sleep(0.004)
+
+
+def press_hotkey(keys: list[str]) -> None:
+    vks = [VK_MAP[k.lower().strip()] for k in keys if k.lower().strip() in VK_MAP]
+    if not vks or len(vks) != len(keys):
+        raise ValueError("无法识别快捷键")
+    pressed = []
+    try:
+        for vk in vks:
+            _send_vk(vk, up=False)
+            pressed.append(vk)
+            time.sleep(0.008)
+        time.sleep(0.016)
+    finally:
+        failures = []
+        for vk in reversed(pressed):
+            try:
+                _send_vk(vk, up=True)
+            except OSError as exc:
+                failures.append(str(exc))
+            time.sleep(0.008)
+        if failures:
+            raise OSError(", ".join(failures))
+
+
+def capture_frame_with_user_ink(strokes_norm: list[list[tuple[float, float]]]) -> tuple[str, Image.Image]:
+    """Capture crisp 1920x1080 desktop frame and composite the user's hand-drawn coral-red ink onto it."""
+    im = ImageGrab.grab(all_screens=False).convert("RGB")
+    if im.size != (1920, 1080):
+        im = im.resize((1920, 1080), Image.Resampling.BILINEAR)
+    if strokes_norm:
+        dr = ImageDraw.Draw(im)
+        w, h = im.size
+        for stroke in strokes_norm:
+            if len(stroke) >= 2:
+                pts = [(int(px * w), int(py * h)) for px, py in stroke]
+                dr.line(pts, fill=(239, 68, 68), width=5)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=82)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), im
+
+
+def _button(button: str, up: bool) -> None:
+    flags = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if button == "left"
+             else (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP))
+    _send_mouse(flags[up])
+
+
+_input_lock = threading.Lock()
+
+
+def execute_action_batch(
+    actions: list[dict[str, Any]],
+    abort_event: threading.Event,
+    subtask_runner: BackgroundSubtaskRunner | None = None,
+    memory: LocalMemoryStore | None = None,
+    *,
+    budget_ms: int = MAX_BATCH_MS,
+    received_at: float | None = None,
+) -> dict[str, Any]:
+    if type(budget_ms) is not int or budget_ms <= 0:
+        return {"ok": False, "error": "Invalid input batch budget"}
+    budget_ms = min(budget_ms, MAX_BATCH_MS)
+    start = time.monotonic() if received_at is None else received_at
+    deadline = start + budget_ms / 1000
+    lock_wait = min(0.35, max(0.0, deadline - time.monotonic()))
+    if not _input_lock.acquire(timeout=lock_wait):
+        return {"ok": False, "error": "已有操作正在执行"}
+    try:
+        planned_ms = sum(duration_ms(str(a.get("act", "")).lower(), a) for a in actions)
+        if time.monotonic() + planned_ms / 1000 >= deadline:
+            raise ValueError(f"输入批次预计耗时 {planned_ms}ms，剩余时间不足，请拆分动作")
+        gestures = Gestures(
+            abort_event, is_failsafe_corner, user32.GetForegroundWindow, VK_MAP,
+            _send_vk, _button, lambda dx, dy: _send_mouse(MOUSEEVENTF_MOVE, dx, dy),
+            lambda x, y: _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                                      round(x * 65535 / MAX_COORD), round(y * 65535 / MAX_COORD)),
+            batch_deadline=deadline,
+        )
+        if IS_MAC:
+            with mac.batch(gestures.check_batch, actions):
+                return _execute(actions, subtask_runner, memory, gestures)
+        return _execute(actions, subtask_runner, memory, gestures)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    finally:
+        _input_lock.release()
+
+
+def _execute(
+    actions: list[dict[str, Any]],
+    subtask_runner: BackgroundSubtaskRunner | None,
+    memory: LocalMemoryStore | None,
+    gestures: Gestures,
+) -> dict[str, Any]:
+    sw, sh = get_screen_size()
+    details: list[str] = []
+    extra_notes: list[str] = []
+    launch_hwnd = None
+    artifact_check_result: dict[str, Any] | None = None
+    readonly_check_only = bool(actions) and all(
+        str(a.get("act", "")).lower() == "system_op" and str(a.get("op", "")).lower() == "check_file"
+        for a in actions
+    )
+    try:
+        for a in actions:
+            gestures.check_batch()
+            act = str(a.get("act", "")).lower()
+            expected = a.get("_foreground_id")
+
+            def check_target():
+                gestures.check_batch()
+
+            check_target()
+            if "target_id" in a and act != "click":
+                raise ValueError("只有单击支持指定控件")
+            if act in GESTURES:
+                gestures.run(act, a)
+                details.append(act)
+                continue
+            if gestures.held and act != "wait":
+                raise ValueError("Release held inputs before other desktop actions")
+            if act in ("click", "double_click", "right_click", "scroll") or (
+                act == "type" and a.get("click_first", True)
+            ):
+                if "target_id" not in a and any(type(a.get(k)) is not int or not 0 <= a[k] <= 1000 for k in ("x", "y")):
+                    raise ValueError("缺少有效的目标坐标")
+            # macOS ROI Retina OCR snap: refine labeled click (x, y) locally (~50ms) to exact text center.
+            if (
+                IS_MAC
+                and act in ("click", "double_click", "right_click")
+                and "target_id" not in a
+                and a.get("label")
+            ):
+                try:
+                    snapped = mac.native("roiSnap", label=str(a["label"]), x=int(a["x"]), y=int(a["y"]))
+                    if isinstance(snapped, list) and len(snapped) == 2:
+                        a = dict(a, x=int(snapped[0]), y=int(snapped[1]))
+                except Exception:
+                    pass
+            px = min(sw - 1, round(a.get("x", 0) * sw / 1000))
+            py = min(sh - 1, round(a.get("y", 0) * sh / 1000))
+
+            # First-principles Windows UIPI check: never silently drop clicks/keys on an elevated window!
+            if act in ("click", "double_click", "right_click", "scroll", "type", "hotkey", "keypad") or act in GESTURES:
+                if act in ("click", "double_click", "right_click", "scroll") or (act == "type" and a.get("click_first", True)):
+                    tgt_hwnd = _target_hwnd_for_point(px, py)
+                else:
+                    fg_now = user32.GetForegroundWindow()
+                    tgt_hwnd = int(fg_now) if isinstance(fg_now, int) else 0
+                if is_uipi_blocked(tgt_hwnd):
+                    return {
+                        "ok": False,
+                        "uipi_blocked": True,
+                        "error": "当前目标窗口以管理员权限运行，普通权限客户端的点击和按键会被 Windows 系统隔离拦截。请在右下角托盘菜单点「以管理员身份重启」后重试。",
+                    }
+
+            if act == "focus_window":
+                target = str(a.get("app") or a.get("title") or a.get("label") or "").strip()
+                ok_f, desc_f = focus_open_window(target)
+                if not ok_f:
+                    return {"ok": False, "error": desc_f}
+                details.append(f"focus:{desc_f}")
+                time.sleep(0.18)
+            elif act == "open_app":
+                app_spec = str(a.get("app", "")).strip()
+                previous_hwnd = user32.GetForegroundWindow()
+                previous_title = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(previous_hwnd, previous_title, 256)
+                focused = False
+                # Grant foreground activation right BEFORE spawning a new app/URL so it doesn't open behind!
+                try:
+                    user32.AllowSetForegroundWindow(wt.DWORD(0xFFFFFFFF))
+                except Exception:
+                    pass
+                if app_spec.lower().startswith(("https://", "http://")):
+                    if not launch_known_app(app_spec):
+                        raise ValueError("网址无效")
+                    details.append("open:web")
+                else:
+                    focused, desc = focus_open_window(app_spec, exact=False)
+                    if not focused:
+                        result = launch_local_app(app_spec)
+                        if result.status != "launched":
+                            return {"ok": False, "error": result.message, "launch_status": result.status}
+                        details.append(f"launch:{result.name}")
+                    else:
+                        details.append(f"focus:{desc}")
+                # Wait briefly for newly opened window/tab to settle and bring it to front if it opened behind.
+                until = time.monotonic() + 1.5
+                while time.monotonic() < until:
+                    gestures.pause(0.12, watch_focus=False)
+                    current = user32.GetForegroundWindow()
+                    if not current:
+                        continue
+                    title = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(current, title, 256)
+                    if focused or current != previous_hwnd or (title.value and title.value != previous_title.value):
+                        gestures.pause(0.18, watch_focus=False)
+                        launch_hwnd = str(user32.GetForegroundWindow() or current)
+                        break
+                if not launch_hwnd:
+                    # If the newly launched app/tab opened in the background, actively pull it to foreground!
+                    pull_q = "浏览器" if app_spec.lower().startswith(("http://", "https://")) else app_spec
+                    ok_pull, _ = focus_open_window(pull_q, exact=False)
+                    if ok_pull:
+                        launch_hwnd = str(user32.GetForegroundWindow() or 0)
+                    else:
+                        time.sleep(0.20)
+                    details.append("launch_dispatched")
+            elif act == "keypad":
+                # Physical keystrokes for an observed numeric keypad. No arbitrary hotkeys.
+                value = a.get("text", "")
+                if not re.fullmatch(r"[0-9]{1,12}[+*/-][0-9]{1,12}", value):
+                    raise ValueError("算式格式无效")
+                operators = {"+": 0x6B, "-": 0x6D, "*": 0x6A, "/": 0x6F}
+                QwenDiveWorker._clear_keypad(check_target)
+                gestures.pause(0.025, watch_focus=False)
+                for key in [*(operators.get(c, ord(c)) for c in value), 0x0D]:
+                    check_target()
+                    _send_vk(key)
+                    try:
+                        time.sleep(0.012)
+                    finally:
+                        _send_vk(key, up=True)
+                    gestures.pause(0.025, watch_focus=False)
+                details.append("keypad")
+            elif act == "bg_subtask":
+                cmd = str(a.get("cmd", "")).strip()
+                title = str(a.get("title") or a.get("label") or "后台子任务")[:36]
+                if cmd and subtask_runner is not None:
+                    tid = subtask_runner.submit_shell(title=title, command=cmd)
+                    details.append(f"bg_subtask:{title}({tid})")
+            elif act == "recall_memory":
+                if memory is not None:
+                    q = str(a.get("query", ""))
+                    mins = a.get("minutes")
+                    hits = memory.search(query=q, minutes_ago=float(mins) if mins else None, limit=5)
+                    summary = "; ".join(f"[{h['time_str'][11:16]} {h['fg_window'][:14]}] {h['user_text'][:28]}" for h in hits)
+                    extra_notes.append(summary or "无匹配记录")
+                    details.append(f"recall:{len(hits)}")
+            elif act == "wait":
+                ms = duration_ms(act, a)
+                gestures.pause(ms / 1000, watch_focus=bool(gestures.held))
+                details.append(f"wait:{ms}ms")
+            elif act == "click_text":
+                query_txt = str(a.get("text") or a.get("label") or "").strip()
+                if not query_txt:
+                    raise ValueError("click_text 缺少目标文字")
+                occ = max(1, int(a.get("occurrence", 1) or 1))
+                hit_xy: tuple[int, int] | None = None
+                hit_src = "ocr"
+                # Fast path: check foreground UIA controls first (with accelerator normalization e.g. 保存(S) <-> 保存)
+                try:
+                    uia_now = extract_foreground_uia(max_elements=80, time_budget_ms=130.0)
+                    uia_matches = match_uia_by_text(uia_now, query_txt)
+                    if uia_matches:
+                        chosen = uia_matches[min(len(uia_matches) - 1, occ - 1)]
+                        hit_xy = (
+                            min(sw - 1, round(int(chosen["x"]) * sw / 1000)),
+                            min(sh - 1, round(int(chosen["y"]) * sh / 1000)),
+                        )
+                        hit_src = f"uia:{str(chosen.get('n') or '')[:16]}"
+                except Exception:
+                    pass
+                # Universal visual path: native Windows WinRT OCR word-span center
+                # Also retry with Win32 accelerator stripped (e.g. "保存(S)" -> "保存", since Windows 11 hides "(S)" unless Alt is held).
+                if hit_xy is None:
+                    screen_im = ImageGrab.grab(all_screens=False)
+                    found = WIN_OCR.find_text(screen_im, query_txt, occurrence=occ, max_age_s=0.35)
+                    if found is None:
+                        stripped_q = normalize_control_text(query_txt)
+                        if stripped_q and stripped_q != query_txt.strip().lower():
+                            found = WIN_OCR.find_text(screen_im, stripped_q, occurrence=occ, max_age_s=0.35)
+                    if found is not None:
+                        hit_xy = (found[0], found[1])
+                        hit_src = f"ocr:{found[2][:16]}"
+                # Graceful fallback to model-provided coordinates if text wasn't recognized
+                if hit_xy is None and all(isinstance(a.get(k), (int, float)) and 0 <= a[k] <= 1000 for k in ("x", "y")):
+                    hit_xy = (px, py)
+                    hit_src = "coord_fallback"
+                if hit_xy is None:
+                    return {
+                        "ok": False,
+                        "recoverable": True,
+                        "miss_kind": "click_text_not_found",
+                        "error": f"屏幕上未识别到文字「{query_txt}」，请改用 UIA target_id 或坐标点击",
+                        "win_ctx": get_window_context(include_uia=True),
+                    }
+                tx, ty = hit_xy
+                if is_uipi_blocked(_target_hwnd_for_point(tx, ty)):
+                    return {
+                        "ok": False,
+                        "uipi_blocked": True,
+                        "error": "当前目标窗口以管理员权限运行，普通权限客户端的点击和按键会被 Windows 系统隔离拦截。请在右下角托盘菜单点「以管理员身份重启」后重试。",
+                    }
+                move_cursor_smooth(tx, ty)
+                btn_kind = "right" if a.get("right") else "left"
+                if a.get("double"):
+                    for idx in range(2):
+                        _click_mouse("left", hold_s=0.035, settle_s=0.025 if idx == 0 else 0.0, check=check_target)
+                        time.sleep(0.035)
+                else:
+                    _click_mouse(btn_kind, check=check_target)
+                details.append(f"click_text({query_txt[:14]}@{tx},{ty},{hit_src})")
+                time.sleep(0.06)
+            elif act == "window_op":
+                ok_w, desc_w = execute_window_op(
+                    str(a.get("op", "")),
+                    app=str(a.get("app", "")),
+                    focus_window_fn=focus_open_window,
+                    hotkey_fn=press_hotkey,
+                    user32=user32,
+                )
+                if not ok_w:
+                    return {"ok": False, "error": desc_w}
+                details.append(desc_w)
+            elif act == "browser_op":
+                ok_b, desc_b = execute_browser_op(
+                    str(a.get("op", "")),
+                    url=str(a.get("url", "")),
+                    query=str(a.get("query") or a.get("text") or ""),
+                    tab_index=int(a.get("tab_index", 0) or 0),
+                    hotkey_fn=press_hotkey,
+                    type_fn=lambda t: type_unicode_direct(t, check_target),
+                    open_url_fn=launch_known_app,
+                )
+                if not ok_b:
+                    return {"ok": False, "error": desc_b}
+                details.append(desc_b)
+            elif act == "system_op":
+                op_name = str(a.get("op", "")).strip().lower()
+                val_str = str(a.get("value") or a.get("text") or "")
+                if op_name == "check_file":
+                    min_mt = 0.0
+                    try:
+                        min_mt = float(a.get("min_mtime") or 0.0)
+                    except (TypeError, ValueError):
+                        min_mt = 0.0
+                    artifact_check_result = check_file_artifact(val_str, min_mtime=min_mt)
+                    if artifact_check_result["exists"]:
+                        details.append(f"system:check_file(FOUND:{artifact_check_result['size']}B)")
+                        extra_notes.append(f"文件已落盘: {artifact_check_result['path']} ({artifact_check_result['size']} bytes)")
+                    else:
+                        details.append("system:check_file(MISSING)")
+                        extra_notes.append(f"文件不存在: {artifact_check_result['path']}")
+                else:
+                    ok_s, desc_s, note_s = execute_system_op(
+                        op_name,
+                        value=val_str,
+                        hotkey_fn=press_hotkey,
+                        send_vk_fn=_send_vk,
+                    )
+                    if not ok_s:
+                        return {"ok": False, "error": desc_s}
+                    if note_s:
+                        extra_notes.append(note_s)
+                    details.append(desc_s)
+            elif act == "click" and "target_id" in a:
+                try:
+                    click_uia_target(a["target_id"], move_cursor_smooth, lambda up: _button("left", up), check_target)
+                    details.append("click:control")
+                except (RuntimeError, ValueError):
+                    if all(isinstance(a.get(k), (int, float)) and 0 <= a[k] <= 1000 for k in ("x", "y")):
+                        move_cursor_smooth(px, py)
+                        _click_mouse("left", check=check_target)
+                        details.append(f"click:fallback({px},{py})")
+                    else:
+                        raise
+                gestures.pause(0.09, watch_focus=False)
+            elif act == "click":
+                move_cursor_smooth(px, py)
+                _click_mouse("left", check=check_target)
+                details.append(f"click({px},{py})")
+                time.sleep(0.05)
+            elif act == "double_click":
+                move_cursor_smooth(px, py)
+                for idx in range(2):
+                    _click_mouse("left", hold_s=0.035, settle_s=0.025 if idx == 0 else 0.0, check=check_target)
+                    time.sleep(0.035)
+                details.append(f"dblclick({px},{py})")
+                time.sleep(0.06)
+            elif act == "right_click":
+                move_cursor_smooth(px, py)
+                _click_mouse("right", check=check_target)
+                details.append(f"rclick({px},{py})")
+                time.sleep(0.06)
+            elif act == "type":
+                click_first = bool(a.get("click_first", True))
+                if click_first:
+                    move_cursor_smooth(px, py)
+                    _click_mouse("left", check=check_target)
+                    # Allow modern React/Vue/contenteditable web editors (~100ms) to acquire focus before typing
+                    time.sleep(0.10)
+                check_target()
+                if a.get("clear"):
+                    press_hotkey(["ctrl", "a"])
+                    time.sleep(0.02)
+                    check_target()
+                    press_hotkey(["backspace"])
+                    time.sleep(0.02)
+                txt = str(a.get("text", ""))
+                if txt:
+                    fg_title_now = ""
+                    if IS_WIN and user32 is not None:
+                        try:
+                            fg_h = user32.GetForegroundWindow()
+                            tbuf = ctypes.create_unicode_buffer(256)
+                            user32.GetWindowTextW(fg_h, tbuf, 256)
+                            fg_title_now = tbuf.value.strip()
+                        except Exception:
+                            fg_title_now = ""
+                    txt = expand_dialog_path_text(txt, fg_title_now)
+                    type_unicode_direct(txt, check_target)
+                    time.sleep(0.025)
+                if a.get("press_enter"):
+                    check_target()
+                    press_hotkey(["enter"])
+                    time.sleep(0.04)
+                details.append(f"type:{txt[:20]!r}")
+            elif act == "hotkey":
+                ks = [str(k) for k in (a.get("keys") or [])]
+                press_hotkey(ks)
+                details.append(f"hotkey:{'+'.join(ks)}")
+                time.sleep(0.06)
+            elif act == "scroll":
+                move_cursor_smooth(px, py, steps=3)
+                check_target()
+                dy = int(a.get("dy", -400))
+                _send_mouse(MOUSEEVENTF_WHEEL, data=ctypes.c_uint32(dy).value)
+                details.append(f"scroll:{dy}")
+            else:
+                raise ValueError("未知桌面操作")
+                time.sleep(0.06)
+
+    finally:
+        gestures.release_all()
+    if not readonly_check_only:
+        time.sleep(0.22)
+    context = get_window_context(include_uia=not readonly_check_only)
+    out: dict[str, Any] = {
+        "ok": True,
+        "verified": True,
+        "detail": ", ".join(details),
+        "memory_notes": " | ".join(extra_notes),
+        "win_ctx": context,
+    }
+    if artifact_check_result is not None:
+        out["artifact_check"] = artifact_check_result
+    return out
+
+
+def _decode_tts_audio(raw: bytes, mime: str):
+    """Decode server-synthesized tts_audio bytes (WAV or MP3) into (float32 mono, sample_rate)."""
+    import io as _io
+    import wave as _wave
+    is_mp3 = bool(mime and "mpeg" in mime) or raw[:3] == b"ID3" or (len(raw) >= 2 and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0)
+    if is_mp3:
+        import av
+        chunks = []
+        sr = 24000
+        with av.open(_io.BytesIO(raw)) as container:
+            stream = container.streams.audio[0]
+            resampler = av.AudioResampler(format="s16", layout="mono")
+            for frame in container.decode(stream):
+                for rf in resampler.resample(frame):
+                    chunks.append(rf.to_ndarray().flatten())
+                    sr = rf.sample_rate
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), sr
+        return np.concatenate(chunks).astype(np.float32) / 32768.0, sr
+    with _wave.open(_io.BytesIO(raw), "rb") as w:
+        sr = w.getframerate()
+        ch = w.getnchannels()
+        pcm = w.readframes(w.getnframes())
+    arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1 and arr.size >= ch:
+        arr = arr.reshape(-1, ch).mean(axis=1)
+    return arr, sr
+
+
+# ---- Instant Native Windows SAPI5 Speaker (<20 ms Chinese voice, zero garble!) ----
+class InstantWindowsSpeaker:
+    def __init__(self, on_state_cb):
+        self._on_state = on_state_cb
+        self._q: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._voice: Any = None
+        self._stop_playback = threading.Event()
+        self._speaking = False
+        threading.Thread(target=self._run_sta, daemon=True).start()
+
+    def _run_sta(self):
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            v = win32com.client.Dispatch("SAPI.SpVoice")
+            voices = v.GetVoices()
+            for i in range(voices.Count):
+                desc = voices.Item(i).GetDescription()
+                if "Huihui" in desc or "Chinese" in desc or "Xiaoxiao" in desc:
+                    v.Voice = voices.Item(i)
+                    break
+            v.Rate = 2
+            v.Volume = 95
+            self._voice = v
+        except Exception:
+            self._voice = None
+        # The queue loop also serves server-synthesized audio (tts_audio) via sounddevice,
+        # which does not need SAPI — keep it alive even when SAPI is unavailable.
+
+        while True:
+            cmd, text = self._q.get()
+            if cmd == "stop":
+                try:
+                    if self._voice is not None:
+                        self._voice.Speak("", 1 | 2)
+                except Exception:
+                    pass
+                if self._speaking:
+                    self._speaking = False
+                    self._on_state(False)
+            elif cmd == "speak" and text:
+                if self._voice is None:
+                    continue  # no SAPI — client-side speech unavailable; server audio still works
+                self._stop_playback.clear()
+                self._speaking = True
+                self._on_state(True)
+                try:
+                    # SAPI is owned by this COM apartment. An interrupt must not wait
+                    # behind synchronous speech or invoke a COM object on the mic thread.
+                    self._voice.Speak(text, 1 | 2 | 16)
+                    while not self._voice.WaitUntilDone(25):
+                        if self._stop_playback.is_set():
+                            self._voice.Speak("", 1 | 2)
+                            break
+                except Exception:
+                    pass
+                finally:
+                    self._speaking = False
+                    self._on_state(False)
+            elif cmd == "audio" and text:
+                raw, mime = text
+                self._stop_playback.clear()
+                self._speaking = True
+                self._on_state(True)
+                try:
+                    x, sr = _decode_tts_audio(raw, mime)
+                    if len(x):
+                        sd.play(x, sr, blocking=True)
+                except Exception:
+                    pass
+                finally:
+                    self._speaking = False
+                    self._on_state(False)
+
+    def speak(self, text: str) -> None:
+        self._q.put(("speak", text))
+
+    def play_audio(self, raw: bytes, mime: str) -> None:
+        # Server-synthesized audio (tts_audio) — pushed through the same queue/worker so
+        # stop()/barge-in cuts it exactly like client-side SAPI speech.
+        self._q.put(("audio", (raw, mime)))
+
+    def stop(self) -> None:
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._stop_playback.set()
+        try:
+            sd.stop()  # cut any in-progress blocking server-audio playback (barge-in)
+        except Exception:
+            pass
+        self._q.put(("stop", ""))
+
+
+# ---- Full-Screen Sky-Blue Border Glow + Bidirectional User/Agent Screen Draw Overlay ----
+if IS_MAC:
+    # Same names, same Windows key codes. The shared code above and below stays as it is.
+    from mac_desktop import (
+        VK_MAP, _button, _send_mouse, _send_vk, click_uia_target, exclude_hwnd_from_capture, extract_foreground_uia,
+        focus_open_window, get_cursor_pos, get_screen_size, get_window_context, is_client_admin, is_uipi_blocked,
+        move_cursor_smooth, press_hotkey, type_unicode_direct,
+    )
+    ImageGrab, WIN_OCR, InstantWindowsSpeaker = mac, mac.ScreenOCR, mac.MacSpeaker
+elif IS_LINUX:
+    _VK_TO_NAME = {v: k for k, v in VK_MAP.items() if len(k) > 1 or k.isalnum()}
+
+    class _LinuxUser32Shim:
+        @staticmethod
+        def GetForegroundWindow() -> int:
+            return 0
+
+        @staticmethod
+        def GetWindowTextW(_hwnd: int, buf: Any, _n: int) -> int:
+            if hasattr(buf, "value"):
+                buf.value = ""
+            return 0
+
+        @staticmethod
+        def AllowSetForegroundWindow(_pid: Any) -> int:
+            return 1
+
+        @staticmethod
+        def WindowFromPoint(_pt: Any) -> int:
+            return 0
+
+        @staticmethod
+        def GetAncestor(_hwnd: Any, _flags: int) -> int:
+            return 0
+
+        @staticmethod
+        def GetAsyncKeyState(vk: int) -> int:
+            esc, alt_d = _lx.poll_hotkey_state()
+            if vk == 0x1B:
+                return 0x8000 if esc else 0
+            if vk in (0x12, 0x44):
+                return 0x8000 if alt_d else 0
+            return 0
+
+    class _LinuxImageGrabShim:
+        @staticmethod
+        def grab(all_screens: bool = False) -> Image.Image:  # noqa: ARG004
+            return _lx.grab_screen_pil()
+
+    user32 = _LinuxUser32Shim()
+    ImageGrab = _LinuxImageGrabShim()
+    InstantWindowsSpeaker = _lx.LinuxSpeechSpeaker
+    exclude_hwnd_from_capture = _lx.exclude_hwnd_from_capture
+    get_screen_size = _lx.get_screen_size
+    get_cursor_pos = _lx.get_cursor_pos
+    is_failsafe_corner = _lx.is_failsafe_corner
+    move_cursor_smooth = _lx.move_cursor_smooth
+    press_hotkey = _lx.press_hotkey
+
+    def focus_open_window(query: str, exact: bool = False) -> tuple[bool, str]:  # noqa: ARG001
+        return _lx.focus_open_window(query)
+
+    def get_window_context(include_uia: bool = False) -> dict[str, Any]:
+        sw, sh = get_screen_size()
+        fg_title, wins = _lx.list_and_active_windows()
+        cx, cy = get_cursor_pos()
+        ctx: dict[str, Any] = {
+            "client_os": "linux",
+            "screen_w": sw,
+            "screen_h": sh,
+            "foreground_title": fg_title,
+            "open_windows": wins[:14],
+            "cursor_xy": [cx, cy],
+        }
+        if include_uia:
+            ctx["uia"] = extract_foreground_uia(max_elements=28, max_depth=12, time_budget_ms=90.0)
+        return ctx
+
+    def type_unicode_direct(text: str, check: Callable[[], None] | None = None) -> None:
+        if check:
+            check()
+        _lx.type_unicode_direct(text)
+
+    def _button(button: str, up: bool) -> None:
+        _lx.send_mouse_button(3 if button == "right" else 1, not up)
+
+    def _send_mouse(flags: int, abs_x: int = 0, abs_y: int = 0, data: int = 0) -> None:
+        if flags & MOUSEEVENTF_WHEEL:
+            _lx.send_scroll(ctypes.c_int32(data).value)
+        elif flags & MOUSEEVENTF_MOVE:
+            if flags & MOUSEEVENTF_ABSOLUTE:
+                sw, sh = get_screen_size()
+                move_cursor_smooth(round(abs_x * (sw - 1) / 65535), round(abs_y * (sh - 1) / 65535), steps=1)
+            else:
+                cx, cy = get_cursor_pos()
+                move_cursor_smooth(cx + abs_x, cy + abs_y, steps=1)
+        elif flags & MOUSEEVENTF_LEFTDOWN:
+            _lx.send_mouse_button(1, True)
+        elif flags & MOUSEEVENTF_LEFTUP:
+            _lx.send_mouse_button(1, False)
+        elif flags & MOUSEEVENTF_RIGHTDOWN:
+            _lx.send_mouse_button(3, True)
+        elif flags & MOUSEEVENTF_RIGHTUP:
+            _lx.send_mouse_button(3, False)
+
+    def _send_vk(vk: int, up: bool = False) -> None:
+        if up:
+            return
+        name = _VK_TO_NAME.get(vk)
+        if name:
+            _lx.press_hotkey([name])
+
+    def is_client_admin() -> bool:
+        return False
+
+    def is_uipi_blocked(_hwnd: Any) -> bool:
+        return False
+
+
+class QwenDiveOverlay(QtWidgets.QWidget):
+    """Click-through transparent overlay when normal; switches to interactive red-ink Draw Mode on Alt+D!"""
+
+    sig_user_drew = QtCore.pyqtSignal(int)  # number of strokes currently on screen
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("QwenDive-Overlay")
+        self._base_flags = (
+            QtCore.Qt.FramelessWindowHint
+            | QtCore.Qt.WindowStaysOnTopHint
+            | (
+                (QtCore.Qt.Window | QtCore.Qt.WindowDoesNotAcceptFocus)
+                if IS_LINUX
+                else QtCore.Qt.Tool
+            )
+        )
+        if IS_LINUX:
+            self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        self.draw_mode = False
+        self.setWindowFlags(self._base_flags | QtCore.Qt.WindowTransparentForInput)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self.setGeometry(QtWidgets.QApplication.primaryScreen().geometry())
+
+        self.agent_state = "listening"
+        self.rms = 0.0
+        self._phase = 0.0
+        self._items: list[dict[str, Any]] = []
+        self._callouts: list[dict[str, Any]] = []  # Contextual floating multi-line text cards anywhere on screen!
+        self._user_strokes: list[list[tuple[float, float]]] = []
+        self._cur_stroke: list[tuple[float, float]] | None = None
+
+        t = QtCore.QTimer(self)
+        t.timeout.connect(self._tick)
+        t.start(33)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        exclude_hwnd_from_capture(int(self.winId()))
+
+    def set_draw_mode(self, enabled: bool) -> None:
+        if self.draw_mode == enabled:
+            return
+        self.draw_mode = enabled
+        was_vis = self.isVisible()
+        if enabled:
+            # Clear the attribute first, or Qt adds WindowTransparentForInput back to the flags.
+            self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, False)
+            self.setWindowFlags(self._base_flags)
+            self.setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.setWindowFlags(self._base_flags | QtCore.Qt.WindowTransparentForInput)
+            self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+            self.unsetCursor()
+        if was_vis:
+            self.show()
+            exclude_hwnd_from_capture(int(self.winId()))
+            if enabled:
+                self.raise_()
+        self.update()
+
+    def get_and_clear_user_strokes(self) -> list[list[tuple[float, float]]]:
+        strokes = list(self._user_strokes)
+        if strokes:
+            self._user_strokes.clear()  # Called from the speech thread. The timer repaints.
+            self.sig_user_drew.emit(0)
+        return strokes
+
+    def has_user_strokes(self) -> bool:
+        return bool(self._user_strokes)
+
+    def clear_user_strokes(self) -> None:
+        self._user_strokes.clear()
+        self._cur_stroke = None
+        self.update()
+        self.sig_user_drew.emit(0)
+
+    def cancel_drawing(self) -> None:
+        self.set_draw_mode(False)
+        self.clear_user_strokes()
+
+    def mousePressEvent(self, ev):
+        if self.draw_mode and ev.button() == QtCore.Qt.LeftButton:
+            w, h = max(1, self.width()), max(1, self.height())
+            pt = (ev.x() / w, ev.y() / h)
+            self._cur_stroke = [pt]
+            self._user_strokes.append(self._cur_stroke)
+            self.update()
+        elif self.draw_mode and ev.button() == QtCore.Qt.RightButton:
+            self.set_draw_mode(False)
+
+    def mouseMoveEvent(self, ev):
+        if self.draw_mode and self._cur_stroke is not None and (ev.buttons() & QtCore.Qt.LeftButton):
+            w, h = max(1, self.width()), max(1, self.height())
+            self._cur_stroke.append((ev.x() / w, ev.y() / h))
+            self.update()
+
+    def mouseReleaseEvent(self, _ev):
+        if self.draw_mode and self._cur_stroke is not None:
+            self._cur_stroke = None
+            self.sig_user_drew.emit(len(self._user_strokes))
+            # Auto-exit interactive pen mode after finishing stroke so user can immediately keep using PC!
+            self.set_draw_mode(False)
+
+    def set_state(self, st: str):
+        self.agent_state = st
+
+    def set_rms(self, r: float):
+        self.rms = r
+
+    @staticmethod
+    def _normalize_bbox(bbox: Any) -> tuple[float, float, float, float] | None:
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return None
+        try:
+            x1, y1, x2, y2 = (max(0.0, min(1000.0, float(v))) / 1000.0 for v in bbox)
+        except (TypeError, ValueError):
+            return None
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return (x1, y1, x2, y2)
+
+    @staticmethod
+    def _draw_hand_circle(
+        p: QtGui.QPainter,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        alpha_f: float = 1.0,
+        seed: float = 0.7,
+    ) -> None:
+        """Render an organic, dynamically-sized hand-drawn coral oval fitted to any object bbox."""
+        path = QtGui.QPainterPath()
+        pts = max(48, min(96, int((rx + ry) * 0.45)))
+        # Natural slight pen overshoot (~1.07 turns) and subtle multi-harmonic hand wobble
+        total_steps = int(pts * 1.07)
+        for i in range(total_steps + 1):
+            frac = i / pts
+            ang = frac * math.pi * 2.0 - 0.35
+            wobble = (
+                1.0
+                + 0.045 * math.sin(ang * 3.0 + seed)
+                + 0.03 * math.cos(ang * 2.0 - seed * 0.5)
+                + 0.015 * math.sin(ang * 5.0 + 1.1)
+            )
+            # Gentle open-loop end taper on the final 7% overshoot
+            drift = 1.0 + max(0.0, frac - 0.92) * 0.16
+            px = cx + math.cos(ang) * rx * wobble * drift
+            py = cy + math.sin(ang) * ry * wobble * drift
+            if i == 0:
+                path.moveTo(px, py)
+            else:
+                path.lineTo(px, py)
+        pen_w = min(4.4, max(2.6, min(rx, ry) * 0.038))
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(
+            QtGui.QPen(
+                QtGui.QColor(239, 68, 68, int(238 * alpha_f)),
+                pen_w,
+                QtCore.Qt.SolidLine,
+                QtCore.Qt.RoundCap,
+                QtCore.Qt.RoundJoin,
+            )
+        )
+        p.drawPath(path)
+
+    def add_annotation(
+        self,
+        x_norm: int,
+        y_norm: int,
+        label: str,
+        kind: str = "circle",
+        duration_ms: int = 2800,
+        bbox: Any = None,
+    ):
+        now = time.perf_counter()
+        nb = self._normalize_bbox(bbox)
+        cx_f = (nb[0] + nb[2]) / 2.0 if nb else (max(0, min(1000, x_norm)) / 1000.0)
+        cy_f = (nb[1] + nb[3]) / 2.0 if nb else (max(0, min(1000, y_norm)) / 1000.0)
+        self._items.append(
+            {
+                "x": cx_f,
+                "y": cy_f,
+                "bbox": nb,
+                "label": label,
+                "kind": kind,
+                "born": now,
+                "until": now + duration_ms / 1000.0,
+            }
+        )
+        self._items = self._items[-5:]
+        self.update()
+
+    def add_callout(
+        self,
+        x_norm: int,
+        y_norm: int,
+        title: str,
+        text: str,
+        circle: bool = True,
+        duration_ms: int = 10000,
+        lane_id: str = "",
+        streaming: bool = False,
+        bbox: Any = None,
+    ):
+        """Spawn or live-update a frosted-glass card beside `(x_norm, y_norm)` or `bbox` (concurrent multi-lane!)."""
+        now = time.perf_counter()
+        nb = self._normalize_bbox(bbox)
+        cx_f = (nb[0] + nb[2]) / 2.0 if nb else (max(0, min(1000, x_norm)) / 1000.0)
+        cy_f = (nb[1] + nb[3]) / 2.0 if nb else (max(0, min(1000, y_norm)) / 1000.0)
+        disp_text = ((text or "").strip()[:240]) + (" ▍" if streaming else "")
+        item = {
+            "lane_id": lane_id or "",
+            "x": cx_f,
+            "y": cy_f,
+            "bbox": nb,
+            "title": (title or "QwenDive").strip()[:32],
+            "text": disp_text,
+            "circle": bool(circle),
+            "streaming": bool(streaming),
+            "born": now,
+            "until": now + max(2500, duration_ms) / 1000.0,
+        }
+        if lane_id:
+            for idx, existing in enumerate(self._callouts):
+                if existing.get("lane_id") == lane_id:
+                    item["born"] = existing["born"]
+                    self._callouts[idx] = item
+                    self.update()
+                    return
+        self._callouts.append(item)
+        self._callouts = self._callouts[-6:]
+        self.update()
+
+    def clear_annotations(self):
+        self._items.clear()
+        self._callouts.clear()
+        self.clear_user_strokes()
+        self.update()
+
+    def _tick(self):
+        if not self.isVisible():
+            return
+        now = time.perf_counter()
+        self._items = [it for it in self._items if it["until"] > now]
+        self._callouts = [c for c in self._callouts if c["until"] > now]
+        self._phase += 0.07
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+
+        # Subtle semi-transparent capture scrim ONLY while actively drawing with pen
+        if self.draw_mode:
+            p.fillRect(0, 0, w, h, QtGui.QColor(15, 23, 42, 24))
+
+        # 1. Full-Screen Inward Sky-Blue Border Glow (amber-coral border when Draw Mode active!)
+        if self.agent_state != "idle" or self.draw_mode:
+            pulse = 0.65 + 0.35 * math.sin(self._phase)
+            boost = min(1.0, self.rms * 14.0) if self.agent_state == "user_speaking" else (0.6 if self.agent_state in ("acting", "speaking") else 0.15)
+            alpha_edge = int(min(175, 72 + 55 * pulse + 45 * boost))
+            edge_w = int(12 + 4 * pulse)
+
+            if self.draw_mode:
+                base_col = QtGui.QColor(239, 68, 68, 175)
+            elif self.agent_state == "user_speaking":
+                base_col = QtGui.QColor(34, 211, 238, alpha_edge)
+            elif self.agent_state == "acting":
+                base_col = QtGui.QColor(56, 189, 248, min(195, alpha_edge + 25))
+            elif self.agent_state == "speaking":
+                base_col = QtGui.QColor(99, 102, 241, alpha_edge)
+            else:
+                base_col = QtGui.QColor(56, 189, 248, int(alpha_edge * 0.72))
+            zero_col = QtGui.QColor(base_col.red(), base_col.green(), base_col.blue(), 0)
+
+            p.setPen(QtCore.Qt.NoPen)
+            for rect, gargs in (
+                ((0, 0, w, edge_w), (0, 0, 0, edge_w)),
+                ((0, h - edge_w, w, edge_w), (0, h, 0, h - edge_w)),
+                ((0, 0, edge_w, h), (0, 0, edge_w, 0)),
+                ((w - edge_w, 0, edge_w, h), (w, 0, w - edge_w, 0)),
+            ):
+                g = QtGui.QLinearGradient(*gargs)
+                g.setColorAt(0, base_col)
+                g.setColorAt(1, zero_col)
+                p.fillRect(*rect, g)
+
+        # 2. User Hand-Drawn Red Ink Strokes (Bidirectional Draw Mode!)
+        if self._user_strokes:
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.setPen(QtGui.QPen(QtGui.QColor(239, 68, 68, 240), 3.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            for stroke in self._user_strokes:
+                if len(stroke) >= 2:
+                    path = QtGui.QPainterPath()
+                    path.moveTo(stroke[0][0] * w, stroke[0][1] * h)
+                    for px, py in stroke[1:]:
+                        path.lineTo(px * w, py * h)
+                    p.drawPath(path)
+
+        # 3. AI On-Screen Adaptive Coral Loop (fitted to bbox!) + Curved Blue Arrow + Subtle Click Ripples
+        now = time.perf_counter()
+        for it in self._items:
+            cx, cy = int(it["x"] * w), int(it["y"] * h)
+            age = max(0.0, now - it["born"])
+            nb = it.get("bbox")
+            if nb:
+                rx = max(24.0, min(w * 0.46, (nb[2] - nb[0]) * w * 0.56))
+                ry = max(16.0, min(h * 0.46, (nb[3] - nb[1]) * h * 0.58))
+            else:
+                rx, ry = 46.0, 26.0
+            if it["kind"] == "circle":
+                self._draw_hand_circle(p, cx, cy, rx, ry, alpha_f=1.0, seed=0.7)
+                # Place curved blue arrow on whichever side has more room so it never clips off-screen
+                right_side = (cx + rx + 64) <= w - 12
+                sign = 1.0 if right_side else -1.0
+                ax0 = cx + sign * (rx + 54.0)
+                ay0 = max(40.0, cy - max(32.0, min(64.0, ry * 0.6)))
+                ax1 = cx + sign * (rx + 6.0)
+                ay1 = cy - 6.0
+                ap = QtGui.QPainterPath(QtCore.QPointF(ax0, ay0))
+                ap.quadTo(QtCore.QPointF(cx + sign * (rx + 36.0), ay0 + 4.0), QtCore.QPointF(ax1, ay1))
+                p.setPen(QtGui.QPen(QtGui.QColor(59, 130, 246, 235), 2.5, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                p.drawPath(ap)
+                p.drawLine(QtCore.QPointF(ax1, ay1), QtCore.QPointF(ax1 + sign * 10.0, ay1 - 7.0))
+                p.drawLine(QtCore.QPointF(ax1, ay1), QtCore.QPointF(ax1 + sign * 11.0, ay1 + 4.0))
+            else:
+                prog = min(1.0, age / 0.55)
+                rad = int(12 + 26 * prog)
+                a_fade = int(220 * (1.0 - prog * 0.7))
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, a_fade), 2.6))
+                p.drawEllipse(QtCore.QPoint(cx, cy), rad, rad)
+
+            lbl = it["label"]
+            if lbl:
+                font = QtGui.QFont("Microsoft YaHei UI", 9, QtGui.QFont.DemiBold)
+                p.setFont(font)
+                fm = QtGui.QFontMetrics(font)
+                tw = fm.horizontalAdvance(lbl) + 18
+                th = 24
+                lx = min(w - tw - 18, max(18, int(cx - tw // 2)))
+                ly_below = int(cy + (ry + 12 if it["kind"] == "circle" else 30))
+                ly = ly_below if (ly_below + th <= h - 18) else max(18, int(cy - ry - th - 12))
+                p.setBrush(QtGui.QColor(12, 12, 16, 224))
+                p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 42), 1.0))
+                p.drawRoundedRect(lx, ly, tw, th, 8, 8)
+                p.setPen(QtGui.QColor(248, 250, 252))
+                p.drawText(QtCore.QRect(lx, ly, tw, th), QtCore.Qt.AlignCenter, lbl)
+
+        # 4. Anywhere-on-Screen Contextual Floating Callout Cards (beside dynamic bbox, auto-avoiding edges!)
+        for co in self._callouts:
+            cx, cy = int(co["x"] * w), int(co["y"] * h)
+            rem = max(0.0, co["until"] - now)
+            alpha_f = max(0.0, min(1.0, rem / 0.6)) if rem < 0.6 else 1.0
+            nb = co.get("bbox")
+            if nb:
+                rx = max(28.0, min(w * 0.45, (nb[2] - nb[0]) * w * 0.56))
+                ry = max(18.0, min(h * 0.45, (nb[3] - nb[1]) * h * 0.58))
+            else:
+                rx, ry = 54.0, 30.0
+
+            # Optional dynamically-sized hand-drawn coral-red loop around the target being described
+            if co["circle"]:
+                self._draw_hand_circle(p, cx, cy, rx, ry, alpha_f=alpha_f, seed=0.6)
+
+            # Measure wrapped multi-line Chinese+English card height cleanly using QFontMetrics
+            title_font = QtGui.QFont("Microsoft YaHei UI", 10, QtGui.QFont.Bold)
+            body_font = QtGui.QFont("Microsoft YaHei UI", 10)
+            card_w = min(380, max(250, int(w * 0.26)))
+            pad = 15
+            wrap_flags = QtCore.Qt.TextWordWrap | QtCore.Qt.TextWrapAnywhere
+            fm_body = QtGui.QFontMetrics(body_font)
+            body_rect = fm_body.boundingRect(0, 0, card_w - pad * 2, 480, wrap_flags, co["text"])
+            title_h = 24 if co["title"] else 0
+            card_h = pad * 2 + title_h + body_rect.height() + 10
+
+            # Smart offset placement outside the dynamic circle so card never covers circled faces/charts/text!
+            offset_x = int(rx + 28) if co["circle"] else 20
+            if cx + offset_x + card_w <= w - 24:
+                bx = cx + offset_x
+                anchor_x = bx
+            elif cx - offset_x - card_w >= 24:
+                bx = cx - offset_x - card_w
+                anchor_x = bx + card_w
+            else:
+                bx = max(24, min(w - card_w - 24, cx - card_w // 2))
+                anchor_x = bx + card_w // 2
+            pref_y = (cy + int(ry + 16)) if (cy + int(ry + 16) + card_h <= h - 28) else (cy - card_h - int(ry + 16))
+            by = max(116, min(h - card_h - 24, pref_y))
+            anchor_y = by + min(26, card_h // 2)
+
+            # Sleek curved sky-blue connector arrow pointing to the outer edge of the dynamic coral loop
+            if co["circle"]:
+                tx = cx + ((rx + 6.0) if anchor_x >= cx else -(rx + 6.0))
+                ty = cy + 6.0
+                cp_x = (anchor_x + tx) / 2.0
+                cp_y = min(anchor_y, ty) - 22.0
+                conn = QtGui.QPainterPath(QtCore.QPointF(anchor_x, anchor_y))
+                conn.quadTo(QtCore.QPointF(cp_x, cp_y), QtCore.QPointF(tx, ty))
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, int(235 * alpha_f)), 2.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                p.drawPath(conn)
+                dx_s = 10.0 if anchor_x >= cx else -10.0
+                p.drawLine(QtCore.QPointF(tx, ty), QtCore.QPointF(tx + dx_s, ty - 6.0))
+                p.drawLine(QtCore.QPointF(tx, ty), QtCore.QPointF(tx + dx_s, ty + 7.0))
+
+            # Frosted dark glass callout card with luminous sky-blue rim
+            p.setBrush(QtGui.QColor(11, 16, 28, int(242 * alpha_f)))
+            p.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, int(195 * alpha_f)), 1.5))
+            p.drawRoundedRect(bx, by, card_w, card_h, 14, 14)
+
+            cur_y = by + pad
+            if co["title"]:
+                p.setFont(title_font)
+                p.setPen(QtGui.QColor(56, 189, 248, int(255 * alpha_f)))
+                p.drawText(QtCore.QRect(bx + pad, cur_y, card_w - pad * 2, title_h), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, f"✦ {co['title']}")
+                cur_y += title_h + 4
+
+            p.setFont(body_font)
+            p.setPen(QtGui.QColor(248, 250, 252, int(252 * alpha_f)))
+            p.drawText(QtCore.QRect(bx + pad, cur_y, card_w - pad * 2, body_rect.height() + 12), wrap_flags, co["text"])
+
+
+# ---- Iconic 7-Lobe Scalloped QwenDive Cloud Orb ----
+class QwenDiveOrb(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(68, 68)
+        self.state = "listening"
+        self.rms = 0.0
+        self._phase = 0.0
+        t = QtCore.QTimer(self)
+        t.timeout.connect(self._anim)
+        t.start(33)
+
+    def _anim(self):
+        if not self.isVisible():
+            return
+        self._phase += 0.09
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        cx, cy = 34.0, 34.0
+        energy = (
+            min(1.0, self.rms * 14.0)
+            if self.state == "user_speaking"
+            else (0.55 if self.state in ("acting", "speaking") else 0.12)
+        )
+        base_r = 24.5 + 2.4 * energy + 1.0 * math.sin(self._phase)
+        lobe_amp = 2.4 + 0.6 * energy
+        rot = self._phase * (0.28 if self.state in ("acting", "speaking") else 0.08)
+
+        cloud = QtGui.QPainterPath()
+        for i in range(121):
+            th = (i / 120.0) * math.pi * 2.0
+            r = base_r + lobe_amp * math.cos(7.0 * (th - rot))
+            px, py = cx + math.cos(th) * r, cy + math.sin(th) * r
+            if i == 0:
+                cloud.moveTo(px, py)
+            else:
+                cloud.lineTo(px, py)
+        cloud.closeSubpath()
+
+        halo = QtGui.QRadialGradient(cx, cy, 33.5)
+        if self.state == "user_speaking":
+            halo.setColorAt(0.0, QtGui.QColor(34, 211, 238, 175))
+            halo.setColorAt(0.65, QtGui.QColor(56, 189, 248, 85))
+            halo.setColorAt(1.0, QtGui.QColor(56, 189, 248, 0))
+        elif self.state == "speaking":
+            halo.setColorAt(0.0, QtGui.QColor(129, 140, 248, 180))
+            halo.setColorAt(0.65, QtGui.QColor(56, 189, 248, 85))
+            halo.setColorAt(1.0, QtGui.QColor(99, 102, 241, 0))
+        else:
+            halo.setColorAt(0.0, QtGui.QColor(56, 189, 248, 150))
+            halo.setColorAt(0.65, QtGui.QColor(99, 102, 241, 65))
+            halo.setColorAt(1.0, QtGui.QColor(56, 189, 248, 0))
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(QtCore.QPointF(cx, cy), 33.5, 33.5)
+
+        fill_grad = QtGui.QRadialGradient(cx - 5, cy - 6, base_r + 4)
+        fill_grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 252))
+        fill_grad.setColorAt(0.45, QtGui.QColor(210, 242, 255, 242))
+        fill_grad.setColorAt(0.80, QtGui.QColor(56, 189, 248, 235))
+        fill_grad.setColorAt(1.0, QtGui.QColor(99, 102, 241, 235))
+        p.setBrush(fill_grad)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 235), 1.8))
+        p.drawPath(cloud)
+
+        tri = QtGui.QPainterPath()
+        tri.moveTo(cx - 6.5, cy - 7.5)
+        tri.lineTo(cx + 8.5, cy - 1.5)
+        tri.lineTo(cx + 1.5, cy + 2.2)
+        tri.lineTo(cx - 1.5, cy + 8.5)
+        tri.closeSubpath()
+        p.setBrush(QtGui.QColor(15, 23, 42, 245))
+        p.setPen(QtGui.QPen(QtGui.QColor(15, 23, 42, 245), 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        p.drawPath(tri)
+
+
+class MinimalStopButton(QtWidgets.QPushButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(22, 22)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.setToolTip("停止 / 空闲时休眠回托盘 (Esc · 右键菜单)")
+        self._hover = False
+
+    def enterEvent(self, ev):
+        self._hover = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hover = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def paintEvent(self, _ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        bg = QtGui.QColor(239, 68, 68, 245) if self._hover else QtGui.QColor(34, 34, 42, 245)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 45), 1.0))
+        p.setBrush(bg)
+        p.drawEllipse(1, 1, 20, 20)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(255, 255, 255, 245))
+        p.drawRoundedRect(QtCore.QRectF(7.2, 7.2, 7.6, 7.6), 1.6, 1.6)
+
+
+def _find_ffmpeg() -> str | None:
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        pattern = os.path.join(
+            local_app,
+            "Microsoft",
+            "WinGet",
+            "Packages",
+            "Gyan.FFmpeg*",
+            "ffmpeg-*",
+            "bin",
+            "ffmpeg.exe",
+        )
+        matches = sorted(glob.glob(pattern), reverse=True)
+        if matches:
+            return matches[0]
+    candidates = []
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        base = os.environ.get(env_var)
+        if base:
+            candidates.append(os.path.join(base, "ffmpeg", "bin", "ffmpeg.exe"))
+            candidates.append(os.path.join(base, "chocolatey", "bin", "ffmpeg.exe"))
+    user_profile = os.environ.get("USERPROFILE")
+    if user_profile:
+        candidates.append(os.path.join(user_profile, "scoop", "shims", "ffmpeg.exe"))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+# ---- QwenDive Core Edge-Speech + Dual-Channel H.264 + UIA + Memory + Subtask Worker ----
+MAC_MAX_UTT_FRAMES = 470  # 15 s of 32 ms frames, so nonstop background speech is still split
+
+
+class QwenDiveWorker(QtCore.QObject):
+    sig_state = QtCore.pyqtSignal(str, str)
+    sig_caption = QtCore.pyqtSignal(str)
+    sig_partial = QtCore.pyqtSignal(str)
+    sig_log = QtCore.pyqtSignal(str)
+    sig_annotate = QtCore.pyqtSignal(int, int, str, str, int, object)
+    sig_callout = QtCore.pyqtSignal(int, int, str, str, bool, int, str, bool, object)
+    sig_lanes = QtCore.pyqtSignal(int, int, object)
+    sig_approval = QtCore.pyqtSignal(str)
+    sig_clear_approval = QtCore.pyqtSignal()
+    sig_rms = QtCore.pyqtSignal(float)
+    sig_ignored = QtCore.pyqtSignal(str, str)
+    sig_toggle_draw = QtCore.pyqtSignal()
+    sig_cancel_draw = QtCore.pyqtSignal()
+    sig_voiceprint_status = QtCore.pyqtSignal(bool, str)
+    sig_set_clipboard = QtCore.pyqtSignal(str)
+
+    def __init__(self, server_wss: str, token: str, overlay: QwenDiveOverlay):
+        super().__init__()
+        self.server_wss = server_wss
+        self.token = token
+        self.overlay = overlay
+        self.session_id = "qd-" + uuid.uuid4().hex[:10]
+        self.out_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=150)
+        self._speech_lock = threading.Lock()
+        self._speech_epoch = 0
+        self._awaiting_stop = False
+        self.abort_ev = threading.Event()
+        self._batch_id: str | None = None
+        self.session_active = threading.Event()  # DEFAULT OFF (Privacy Tray Standby!)
+        self.mic_muted = False
+        self.ai_playing = False
+        self.voice_reply_enabled = False  # DEFAULT SILENT! QwenDive executes quietly & shows pill text (0 speaker echo!)
+        self.duplex_always_listen = os.environ.get("QWENDIVE_DUPLEX_MIC", "0") == "1"
+        self.max_lanes = max(2, min(8, int(os.environ.get("QWENDIVE_MAX_LANES", "8"))))
+        self.active_lanes_count = 0
+        self.annotate_only = False
+        self.listen_mode = "smart"
+        self.safety_mode = "smart"
+        self._stop_all = False
+        self.drafting = False  # The user is typing in the Mac console.
+        self.local_ssl: ssl.SSLContext | None = None
+        self._ff_proc: subprocess.Popen | None = None
+        self._main_ws: Any = None
+        self._video_ws: Any = None
+        self._main_loop: asyncio.AbstractEventLoop | None = None
+        self._video_loop: asyncio.AbstractEventLoop | None = None
+        self.mic_stream_open = False
+        self._asr_q: queue.Queue[tuple[int, np.ndarray, float]] = queue.Queue(maxsize=32)
+
+        self.memory = LocalMemoryStore()
+        self.feedback = FeedbackStore()
+        self._utterances: dict[str, str] = {}
+        self._gateway_launch = False
+        self.edge_asr = LocalSenseVoiceEngine()  # pluggable ASR core: QWENDIVE_ASR_BACKEND (.env), issue #8
+        self.local_vad = create_vad_backend()    # pluggable VAD: QWENDIVE_VAD_BACKEND=silero|energy, issue #8
+        self.speaker = InstantWindowsSpeaker(self._on_speaker_state)
+        self.subtasks = BackgroundSubtaskRunner(self._on_subtask_done)
+
+    def maybe_speak(self, text: str) -> None:
+        """Speak aloud ONLY if user explicitly enabled voice replies; default is SILENT visual feedback!"""
+        if self.voice_reply_enabled and text.strip():
+            self.speaker.speak(text.strip())
+
+    @property
+    def is_active(self) -> bool:
+        return self.session_active.is_set()
+
+    def _on_subtask_done(self, task_id: str, title: str, ok: bool, summary: str) -> None:
+        tag = "完成" if ok else "异常"
+        self.sig_log.emit(f"[后台任务{tag} · {title}] {summary}")
+        self.memory.record(fg_window="BackgroundSubtask", user_text=title, ai_reply=summary[:200], actions_summary=f"subtask:{task_id}", mode="plan")
+        first_line = summary.splitlines()[1] if len(summary.splitlines()) > 1 else summary
+        spoken = f"后台任务{title}已{tag}。" if ok else f"后台任务{title}出现异常。"
+        if self.session_active.is_set():
+            self.sig_caption.emit(f"✓ {title}: {first_line[:16]}")
+            self.maybe_speak(spoken)
+
+    def set_active(self, active: bool) -> None:
+        if active:
+            prewarm_app_catalog()
+            self.session_active.set()
+            self.sig_state.emit("listening", "连接中...")
+            self.enqueue(
+                {
+                    "type": "config",
+                    "listen_mode": self.listen_mode,
+                    "annotate_only": self.annotate_only,
+                    "safety_mode": self.safety_mode,
+                }
+            )
+        else:
+            self.session_active.clear()
+            self._invalidate_speech()
+            self.feedback.reset_context()
+            self.speaker.stop()
+            self.subtasks.cancel_all()
+            self.sig_clear_approval.emit()
+            self.sig_rms.emit(0.0)
+            if self._ff_proc is not None:
+                try:
+                    self._ff_proc.terminate()
+                except Exception:
+                    pass
+                self._ff_proc = None
+            for lp, sock in ((self._main_loop, self._main_ws), (self._video_loop, self._video_ws)):
+                if lp is not None and sock is not None:
+                    try:
+                        asyncio.run_coroutine_threadsafe(sock.close(), lp)
+                    except Exception:
+                        pass
+            self.sig_state.emit("idle", "待机中 (已关麦)")
+
+    def shutdown(self) -> None:
+        self._stop_all = True
+        self.set_active(False)
+
+    def _on_speaker_state(self, playing: bool) -> None:
+        self.ai_playing = playing
+        if self.session_active.is_set():
+            self.enqueue({"type": "tts_state", "playing": playing})
+            if not playing:
+                self.sig_state.emit("listening", "聆听中")
+
+    def start(self) -> None:
+        threading.Thread(target=lambda: asyncio.run(self._ws_main()), daemon=True).start()
+        threading.Thread(target=lambda: asyncio.run(self._ws_video_channel()), daemon=True).start()
+        threading.Thread(target=self._run_asr_worker, daemon=True).start()
+        threading.Thread(target=self._run_local_edge_mic, daemon=True).start()
+        threading.Thread(target=self._run_hotkey_watcher, daemon=True).start()
+
+    def _run_asr_worker(self) -> None:
+        """Process completed utterances in order, discarding any superseded by Stop."""
+        while not self._stop_all:
+            try:
+                epoch, audio_f32, peak_r = self._asr_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if not self.is_active or epoch != self._speech_epoch:
+                continue
+            try:
+                self._process_local_utterance(audio_f32, peak_r, epoch)
+            except Exception as e:
+                self.sig_log.emit(f"[ASR异常] {e}")
+
+    def enqueue(self, item: dict[str, Any], *, epoch: int | None = None) -> None:
+        with self._speech_lock:
+            if epoch is not None and (epoch != self._speech_epoch or not self.is_active):
+                return
+            try:
+                self.out_q.put_nowait((self._speech_epoch, item))
+            except queue.Full:
+                return
+
+    def _invalidate_speech(self, *, notify: bool = False, epoch: int | None = None) -> bool:
+        """Fence queued, currently transcribing and already dequeued audio/messages."""
+        with self._speech_lock:
+            if epoch is not None and epoch != self._speech_epoch:
+                return False
+            self._speech_epoch += 1
+            self.abort_ev.set()
+            self._utterances.clear()
+            # Preserve configuration across a stop, never an old approval or command.
+            config = {}
+            for pending in (self._asr_q, self.out_q):
+                while True:
+                    try:
+                        item = pending.get_nowait()
+                    except queue.Empty:
+                        break
+                    if pending is self.out_q and item[1].get("type") == "config":
+                        config.update(item[1])
+            self._awaiting_stop = notify and self._main_ws is not None
+            if notify:
+                self.out_q.put_nowait((self._speech_epoch, {"type": "manual_barge_in"}))
+            if self.is_active and config:
+                self.out_q.put_nowait((self._speech_epoch, config))
+            return True
+
+    def _cancel_batch(self, req_id: str) -> None:
+        if req_id and self._batch_id == req_id:
+            self.abort_ev.set()
+
+    def trigger_stop(self, *, epoch: int | None = None) -> None:
+        if not self._invalidate_speech(notify=True, epoch=epoch):
+            return
+        self.speaker.stop()
+        self.sig_clear_approval.emit()
+        self.sig_state.emit("listening", "聆听中")
+
+    def reset_adaptive_voiceprint(self) -> None:
+        self.edge_asr.voiceprint.clear_profile()
+        self.sig_voiceprint_status.emit(True, self.edge_asr.voiceprint.status_label)
+        self.sig_log.emit("🔄 已重置自适应声纹，将自动从您接下来的 2 条指令静默学习。")
+
+    def toggle_adaptive_voiceprint(self) -> None:
+        self.edge_asr.voiceprint.enabled = not self.edge_asr.voiceprint.enabled
+        self.sig_voiceprint_status.emit(self.edge_asr.voiceprint.enabled, self.edge_asr.voiceprint.status_label)
+        self.sig_log.emit(f"🔐 自适应声纹锁：{self.edge_asr.voiceprint.status_label}")
+
+    _keypad_escape = threading.Lock()
+
+    @staticmethod
+    def _clear_keypad(check: Callable[[], None]) -> None:
+        # Serialize only our own Escape pulse with polling. A physical key held
+        # afterward is still detected; there is no blanket debounce interval.
+        with QwenDiveWorker._keypad_escape:
+            check()
+            _send_vk(0x1B)
+            try:
+                time.sleep(0.012)
+            finally:
+                _send_vk(0x1B, up=True)
+
+    def _run_hotkey_watcher(self) -> None:
+        """Global shortcuts while Active:
+          - Double-Esc (or single Esc while speaking/drawing): Stop / Clear Draw
+          - Alt+D: Toggle Bidirectional Red-Ink Draw Mode!
+        """
+        VK_ESCAPE = 0x1B
+        VK_MENU = 0x12
+        VK_D = 0x44
+        prev_esc = False
+        prev_alt_d = False
+        last_esc = 0.0
+        while not self._stop_all:
+            if not self.session_active.is_set():
+                time.sleep(0.12)
+                prev_esc = False
+                prev_alt_d = False
+                continue
+            with self._keypad_escape:
+                esc_down = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+            if esc_down and not prev_esc:
+                t = time.perf_counter()
+                if (self.overlay.draw_mode or self.overlay.has_user_strokes()) and (t - last_esc) >= 0.45:
+                    self.sig_cancel_draw.emit()  # Only the GUI thread may change window flags.
+                elif self.ai_playing or (t - last_esc) < 0.45:
+                    self.trigger_stop()
+                last_esc = t
+            prev_esc = esc_down
+
+            alt_d_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000) and bool(user32.GetAsyncKeyState(VK_D) & 0x8000)
+            if alt_d_down and not prev_alt_d:
+                self.sig_toggle_draw.emit()
+            prev_alt_d = alt_d_down
+            time.sleep(0.03)
+
+    def submit_text(self, text: str) -> None:
+        """Handle a typed command in order with speech. Only a stop may overtake what is queued."""
+        if is_stop_intent(text):
+            self.trigger_stop()
+            return
+        try:
+            self._asr_q.put_nowait((self._speech_epoch, text, 0.0))
+        except queue.Full:
+            self.sig_caption.emit("语音处理繁忙，请再说一次")
+
+    def _process_local_utterance(self, audio_f32: np.ndarray, rms_peak: float,
+                                 epoch: int | None = None) -> None:
+        """P0+P1 Full-Duplex Edge Pipeline (runs continuously even while actions execute!):
+          1. Adaptive 3-Zone CAM++ Voiceprint (~50 ms) -> blocks clear strangers/TV, never rigidly locks out owner!
+          2. Local SenseVoice-Small int8 -> ASR + AED (BGM/Laughter/Cough filter)
+          3. Local Zero-LLM Everyday Shortcuts (<20 ms) -> instant OS execution + confirms owner voiceprint!
+          4. Otherwise sends ~150-byte UTF-8 JSON with `utt_id` to `01` Qwen4-35B (queued seamlessly if busy!).
+        """
+        if epoch is None:
+            epoch = self._speech_epoch
+        typed = isinstance(audio_f32, str)
+        et = EdgeTranscript(audio_f32) if typed else self.edge_asr.transcribe_and_verify(audio_f32, 16000, is_partial=False)
+        if not self.is_active or epoch != self._speech_epoch or (self.mic_muted and not typed):
+            return
+        txt = et.text.strip()
+        low = txt.lower()
+        has_wake = any(w in low for w in ("qwendive", "skydive", "千跃", "问跃", "天问", "小云", "助手"))
+
+        # 1. Flexible Adaptive Voiceprint check: block clear strangers (<0.30) unless loud explicit wake call
+        if not et.voiceprint_pass and not (has_wake and rms_peak >= 0.040):
+            self.sig_ignored.emit(txt or "(非主人语音)", f"声纹过滤({et.voiceprint_score:.2f})")
+            return
+
+        # 2. SenseVoice native AED non-speech rejection (BGM / Laughter / Cough / Applause)
+        if et.is_non_speech_event:
+            ev = ",".join(et.aed_tags) or "非人声"
+            self.sig_ignored.emit(txt or f"[{ev}]", f"声学事件:{ev}")
+            return
+
+        if not txt:
+            return
+
+        eligible = self.listen_mode != "wake" or has_wake or typed
+        signal = self.feedback.observe(txt) if eligible else ""
+        if signal == "pure":
+            if self.active_lanes_count or self.ai_playing:
+                self.trigger_stop(epoch=epoch)
+            self.sig_state.emit("listening", "收到反馈")
+            return
+        if signal == "mixed":
+            txt = command_after_feedback(txt)
+            if has_wake and self.listen_mode == "wake" and not any(
+                word in txt.lower() for word in ("qwendive", "skydive", "千跃", "问跃", "天问", "小云", "助手")
+            ):
+                txt = "千跃，" + txt
+        # Stop is processed on-device first, including when only TTS is active.
+        # SenseVoice can hear 停一下 as 听一下, which means nothing on its own.
+        if is_stop_intent(txt) or (IS_MAC and txt.strip(" ，。!！") == "听一下"):
+            self.trigger_stop(epoch=epoch)
+            return
+        # Clicking our console or pen makes this app frontmost on a Mac, and then nothing can be controlled.
+        # Never move the focus under a running batch or away from someone typing.
+        focused = True
+        if IS_MAC and eligible and _input_lock.acquire(blocking=False):
+            try:
+                focused = mac.native("dismiss", keep=self.drafting)
+            finally:
+                _input_lock.release()
+        utt_id = uuid.uuid4().hex[:8]
+        # Stash owner embedding candidate (will auto-learn ONLY once confirmed as a real command!)
+        if et.embedding is not None and rms_peak >= 0.022:
+            self.edge_asr.voiceprint.stash_candidate(utt_id, et.embedding)
+
+        self.sig_log.emit(
+            f"[端侧 {et.asr_ms:.0f}ms | 声纹:{et.voiceprint_zone}({et.voiceprint_score}) | aed={et.aed_tags}] {txt}"
+        )
+
+        # 3. Local <20 ms Everyday Shortcut check
+        # Connected application launches use the same exclusive queue as other desktop input.
+        # Keep offline shortcuts available without bypassing approval or an active batch.
+        sc = None
+        if (focused and eligible and not self.annotate_only and self.safety_mode != "strict"
+                and not self.active_lanes_count and not self.overlay.has_user_strokes()
+                and not (self._gateway_launch and parse_open_request(txt))
+                and _input_lock.acquire(blocking=False)):
+            try:
+                if epoch != self._speech_epoch or not self.is_active:
+                    return
+                sc = try_execute_local_shortcut(txt)
+            finally:
+                _input_lock.release()
+        if epoch != self._speech_epoch or not self.is_active:
+            return
+        if sc and sc.matched:
+            if sc.launch:
+                self.feedback.outcome("launch", "ok" if sc.launch.status == "launched" else sc.launch.status)
+            else:
+                self.feedback.outcome("shortcut", "ok")
+            if self.edge_asr.voiceprint.confirm_owner_utterance(utt_id):
+                self.sig_voiceprint_status.emit(True, self.edge_asr.voiceprint.status_label)
+            self.sig_state.emit("acting", f"[{sc.elapsed_ms:.0f}ms] {sc.label}")
+            self.sig_log.emit(f"⚡ [本地快捷 {sc.elapsed_ms:.1f}ms · 0大模型] {sc.label}")
+            fg = get_window_context(include_uia=False).get("foreground_title", "")
+            self.memory.record(fg_window=fg, user_text=txt, ai_reply=sc.speak, actions_summary=sc.label, mode="shortcut")
+            self.maybe_speak(sc.speak)
+            self.sig_state.emit("listening", sc.speak or sc.label)
+            return
+
+        # Send the transcript, UI context and recent activity without microphone audio.
+        ctx = get_window_context(include_uia=True)
+        with self._speech_lock:
+            if epoch != self._speech_epoch or not self.is_active:
+                return
+            self._utterances[utt_id] = txt
+            if len(self._utterances) > 64:
+                self._utterances.pop(next(iter(self._utterances)), None)
+        payload: dict[str, Any] = {
+            "type": "text_input" if typed else "local_transcript",
+            "utt_id": utt_id,
+            "text": txt,
+            "asr_ms": round(et.asr_ms, 1),
+            "aed_tags": et.aed_tags,
+            "emotion": et.emotion,
+            "voiceprint_score": et.voiceprint_score,
+            "voiceprint_zone": et.voiceprint_zone,
+            "rms_peak": round(rms_peak, 4),
+            "win_ctx": ctx,
+            "memory_recent": self.memory.recent_summary(limit=5),
+        }
+        if self.overlay.has_user_strokes():
+            strokes = self.overlay.get_and_clear_user_strokes()
+            b64_ink, _im = capture_frame_with_user_ink(strokes)
+            payload["draw_overlay_b64"] = b64_ink
+            self.sig_log.emit(f"✏️ 已叠加 {len(strokes)} 笔手绘红圈并发送至 Qwen4-35B")
+
+        self.enqueue(payload, epoch=epoch)
+
+    def _run_local_edge_mic(self) -> None:
+        """TRUE Full-Duplex On-Device VAD + Continuous Recording Loop:
+          - NEVER drops user speech while QwenDive is thinking, clicking, typing, or running subtasks!
+          - Even if optional voice playback is enabled, loud user barge-in immediately ducks TTS & keeps recording!
+        """
+        MAX_UTT_FRAMES = 375  # ~12.0s at 512 samples / 16kHz (prevents unbounded SenseVoice O(T^2) RAM growth)
+        MAX_PARTIAL_FRAMES = 188  # ~6.0s tail for mid-utterance stop-word partials
+        partial_busy = threading.Lock()
+        while not self._stop_all:
+            if not self.session_active.wait(timeout=0.15):
+                continue
+            if self.mic_muted:
+                time.sleep(0.1)
+                continue
+
+            pre_roll: deque[np.ndarray] = deque(maxlen=8)
+            utt_chunks: list[np.ndarray] = []
+            in_utt = [False]
+            speech_frames = [0]
+            utt_rms_peak = [0.0]
+            active_until = [0.0]
+            last_partial_t = [0.0]
+            barge_frames = [0]
+            capture_epoch = self._speech_epoch
+            discard_until = 0.0
+            vad_only = (IS_MAC or IS_LINUX) and self.local_vad.ready
+            self.local_vad.reset()
+
+            def _dispatch_final(chunks: list[np.ndarray], peak_r: float, epoch: int) -> None:
+                audio_f32 = np.concatenate(chunks[-MAX_UTT_FRAMES:] if IS_LINUX else chunks).astype(np.float32)
+                try:
+                    if self.is_active and epoch == self._speech_epoch:
+                        self._asr_q.put_nowait((epoch, audio_f32, peak_r))
+                except queue.Full:
+                    try:
+                        self.sig_caption.emit("语音处理繁忙，请再说一次")
+                    except RuntimeError:
+                        pass
+
+            last_partial_sent = [""]
+
+            def _dispatch_partial(chunks: list[np.ndarray], epoch: int) -> bool:
+                # Each partial decodes the whole utterance. Retry on a later frame rather than queue behind one.
+                if not self.edge_asr.ready or not partial_busy.acquire(blocking=False):
+                    return False
+                audio_f32 = np.concatenate(chunks[-MAX_PARTIAL_FRAMES:] if IS_LINUX else chunks).astype(np.float32)
+
+                def _run_p():
+                    try:
+                        et = self.edge_asr.transcribe_and_verify(audio_f32, 16000, is_partial=True)
+                    finally:
+                        partial_busy.release()
+                    if not self.is_active or epoch != self._speech_epoch or self._stop_all:
+                        return
+                    if et.text and not et.is_non_speech_event:
+                        try:
+                            self.sig_partial.emit(et.text)
+                        except RuntimeError:
+                            return
+                        if is_stop_intent(et.text, partial=True):
+                            self.trigger_stop(epoch=epoch)
+                            return
+                        if feedback_signal(et.text) == "pure":
+                            return
+                        if len(et.text) >= 3 and et.text != last_partial_sent[0]:
+                            last_partial_sent[0] = et.text
+                            self.enqueue({"type": "local_transcript_partial", "text": et.text}, epoch=epoch)
+
+                threading.Thread(target=_run_p, daemon=True).start()
+                return True
+
+            def _cb(indata, frames, _t, status):
+                nonlocal capture_epoch, discard_until
+                epoch = self._speech_epoch
+                if not self.is_active or self.mic_muted or capture_epoch != epoch:
+                    # Ignore the rest of an utterance interrupted in the middle.
+                    if in_utt[0]:
+                        discard_until = time.perf_counter() + 0.20
+                    capture_epoch = epoch
+                    last_partial_sent[0] = ""
+                    pre_roll.clear()
+                    utt_chunks.clear()
+                    in_utt[0] = False
+                    speech_frames[0] = 0
+                    utt_rms_peak[0] = 0.0
+                    active_until[0] = 0.0
+                    barge_frames[0] = 0
+                    try:
+                        self.sig_rms.emit(0.0)
+                    except RuntimeError:
+                        pass  # Qt object already deleted during shutdown
+                    if not self.is_active or self.mic_muted:
+                        return
+
+                f32 = indata[:, 0].astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(f32 * f32) + 1e-12))
+
+                # If optional voice reply happens to be playing:
+                # - In headphone/AEC true-duplex mode (`duplex_always_listen`), NEVER drop normal user speech!
+                # - Otherwise apply loud-barge-in echo guard so laptop speakers don't self-trigger.
+                if self.ai_playing and not self.duplex_always_listen:
+                    if rms > 0.048:
+                        barge_frames[0] += 1
+                        if barge_frames[0] >= 3:
+                            self.speaker.stop()
+                            barge_frames[0] = 0
+                    else:
+                        barge_frames[0] = 0
+                        pre_roll.append(f32.copy())
+                        return
+
+                self.sig_rms.emit(rms)
+                now = time.perf_counter()
+
+                # Always feed EVERY 512-sample frame to Silero VAD so its RNN state never starves!
+                vad_sp = self.local_vad.is_speech_frame(f32)
+                is_sp = (vad_sp and rms > 0.007) or (rms > 0.022 and not vad_only)
+                if now < discard_until:
+                    if is_sp:
+                        discard_until = now + 0.20
+                    return
+                # Steady noise can stay above the volume gates, so on Mac/Linux only the VAD keeps a sentence open.
+                full = (IS_MAC and len(utt_chunks) >= MAC_MAX_UTT_FRAMES) or (IS_LINUX and len(utt_chunks) >= MAX_UTT_FRAMES)
+                if not full and (is_sp or (in_utt[0] and rms > 0.012 and not vad_only)):
+                    if not in_utt[0]:
+                        in_utt[0] = True
+                        speech_frames[0] = 0
+                        utt_rms_peak[0] = rms
+                        last_partial_t[0] = now
+                        if self.ai_playing and self.duplex_always_listen:
+                            self.speaker.stop()
+                        self.sig_state.emit("user_speaking", "正在听…")
+                        utt_chunks.extend(pre_roll)
+                        pre_roll.clear()
+                    if rms > utt_rms_peak[0]:
+                        utt_rms_peak[0] = rms
+                    speech_frames[0] += 1
+                    active_until[0] = now + 0.28
+                    utt_chunks.append(f32.copy())
+                    if (speech_frames[0] >= 12 and (now - last_partial_t[0]) >= 0.35
+                            and _dispatch_partial(list(utt_chunks), epoch)):
+                        last_partial_t[0] = now
+                elif in_utt[0] and now <= active_until[0] and not full:
+                    utt_chunks.append(f32.copy())
+                else:
+                    if in_utt[0]:
+                        done_chunks = list(utt_chunks)
+                        peak_r = utt_rms_peak[0]
+                        sf = speech_frames[0]
+                        utt_chunks.clear()
+                        in_utt[0] = False
+                        speech_frames[0] = 0
+                        utt_rms_peak[0] = 0.0
+                        if sf >= 4 or vad_only:  # Silero already required enough speech.
+                            _dispatch_final(done_chunks, peak_r, epoch)
+                        else:
+                            self.sig_state.emit("listening", "聆听中")
+                    pre_roll.append(f32.copy())
+
+            try:
+                with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb):
+                    self.mic_stream_open = True
+                    while not self._stop_all and self.session_active.is_set() and not self.mic_muted:
+                        time.sleep(0.08)
+            except Exception as e:
+                self.sig_caption.emit(f"麦克风不可用: {e}")
+                time.sleep(1.0)
+            finally:
+                self.mic_stream_open = False
+                try:
+                    self.sig_rms.emit(0.0)
+                except RuntimeError:
+                    pass  # Qt object already deleted during shutdown
+
+    async def _mac_stream(self, sock: Any) -> None:
+        control = codec = None
+        failed = False
+        while self.is_active and not self._stop_all:
+            start = time.monotonic()
+            if self._gateway_launch and control is not self._main_ws:
+                # The gateway drops video until its session is ready, and a new one has to start on a keyframe.
+                control, codec = self._main_ws, mac.Encoder()
+            try:
+                packet = codec and codec.encode(await asyncio.to_thread(mac.grab))
+                failed = False
+            except RuntimeError as exc:
+                packet = None
+                if not failed:
+                    self.sig_log.emit(f"屏幕采集暂停：{exc}")
+                    self.sig_caption.emit("屏幕不可用，请检查权限")
+                failed = True
+            if packet and self.is_active:
+                await sock.send(packet)
+            await asyncio.sleep(max(0.0, 0.5 - (time.monotonic() - start)))
+
+    async def _ws_video_channel(self) -> None:
+        """Dedicated Parallel Full-HD 1920x1080 AUD H.264 + Windows UIA Channel (Active ONLY when woken!)."""
+        self._video_loop = asyncio.get_running_loop()
+        ssl_ctx = self.local_ssl
+        if ssl_ctx is None:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+        video_wss = self.server_wss.replace("/ws/skydive-native", "/ws/skydive-video")
+        url = f"{video_wss.rstrip('/')}?session={self.session_id}&token={self.token}"
+        ff_bin = None if IS_MAC else _find_ffmpeg()
+        AUD = b"\x00\x00\x00\x01\x09"
+        ff_warned = False
+
+        while not self._stop_all:
+            if not self.session_active.is_set():
+                await asyncio.sleep(0.15)
+                continue
+            if not IS_MAC:
+                if ff_bin is None:
+                    ff_bin = _find_ffmpeg()
+                if ff_bin is None:
+                    if not ff_warned:
+                        ff_warned = True
+                        try:
+                            self.sig_log.emit(
+                                "[ffmpeg] 未找到 ffmpeg，屏幕流已暂停；安装并加入 PATH 后会自动恢复。"
+                                " (ffmpeg not found - screen streaming paused until it is on PATH.)"
+                            )
+                        except RuntimeError:
+                            pass
+                    await asyncio.sleep(5.0)
+                    continue
+            proc = None
+            try:
+                async with websockets.connect(url, ssl=(ssl_ctx if url.startswith("wss") else None), max_size=16 * 1024 * 1024, ping_interval=20, compression=None) as vws:
+                    self._video_ws = vws
+
+                    async def _ctx_pump():
+                        last_fg = ""
+                        tick = 0
+                        while not self._stop_all and self.session_active.is_set():
+                            try:
+                                ctx = await asyncio.to_thread(get_window_context, tick % 3 == 0)
+                                fg = ctx.get("foreground_title", "")
+                                if fg != last_fg or tick % 3 == 0:
+                                    if "uia" not in ctx:
+                                        ctx = await asyncio.to_thread(get_window_context, True)
+                                    last_fg = fg
+                                    await vws.send(json.dumps({"type": "win_ctx", "win_ctx": ctx}, ensure_ascii=False))
+                                tick += 1
+                            except Exception:
+                                break
+                            await asyncio.sleep(0.6)
+
+                    ctask = asyncio.create_task(_ctx_pump())
+                    try:
+                        if IS_MAC:
+                            await self._mac_stream(vws)
+                        elif ff_bin:
+                            if IS_LINUX:
+                                sw, sh = get_screen_size()
+                                disp = os.environ.get("QWENDIVE_CAPTURE_DISPLAY") or os.environ.get("DISPLAY", ":0")
+                                cap_args = [
+                                    "-f", "x11grab", "-framerate", "2", "-draw_mouse", "1",
+                                    "-video_size", f"{sw}x{sh}", "-i", disp,
+                                ]
+                                v_qual = ["-crf", "22", "-maxrate", "600k", "-bufsize", "600k"]
+                            else:
+                                cap_args = ["-f", "gdigrab", "-framerate", "2", "-draw_mouse", "1", "-i", "desktop"]
+                                v_qual = ["-crf", "27", "-maxrate", "130k", "-bufsize", "130k"]
+                            cmd = [
+                                ff_bin, "-hide_banner", "-loglevel", "error",
+                                *cap_args,
+                                "-vf", "scale=1920:1080:flags=bilinear",
+                                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                                "-pix_fmt", "yuv420p", *v_qual,
+                                "-x264-params", "repeat-headers=1:annexb=1:aud=1", "-g", "60", "-bf", "0",
+                                "-flush_packets", "1", "-f", "h264", "pipe:1",
+                            ]
+                            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                            proc = subprocess.Popen(
+                                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, creationflags=creationflags
+                            )
+                            self._ff_proc = proc
+                            assert proc.stdout is not None
+                            fd = proc.stdout.fileno()
+                            aud_buf = bytearray()
+                            while not self._stop_all and self.session_active.is_set() and proc.poll() is None:
+                                chunk = await asyncio.to_thread(os.read, fd, 16384)
+                                if not chunk:
+                                    break
+                                aud_buf.extend(chunk)
+                                while True:
+                                    first = aud_buf.find(AUD)
+                                    if first < 0:
+                                        break
+                                    if first > 0:
+                                        del aud_buf[:first]
+                                    nxt = aud_buf.find(AUD, len(AUD))
+                                    if nxt < 0:
+                                        break
+                                    au = bytes(aud_buf[:nxt])
+                                    del aud_buf[:nxt]
+                                    if len(au) > len(AUD) and self.session_active.is_set():
+                                        await vws.send(b"\x05" + au)
+                    finally:
+                        ctask.cancel()
+                        self._video_ws = None
+                        if proc is not None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                            if self._ff_proc is proc:
+                                self._ff_proc = None
+            except Exception:
+                import traceback; traceback.print_exc()
+                self._video_ws = None
+                if self.session_active.is_set():
+                    await asyncio.sleep(1.5)
+
+    async def _ws_main(self) -> None:
+        self._main_loop = asyncio.get_running_loop()
+        ssl_ctx = self.local_ssl
+        if ssl_ctx is None:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+        url = f"{self.server_wss.rstrip('/')}?session={self.session_id}&token={self.token}"
+
+        while not self._stop_all:
+            if not self.session_active.is_set():
+                await asyncio.sleep(0.15)
+                continue
+            try:
+                async with websockets.connect(
+                    url,
+                    ssl=(ssl_ctx if url.startswith("wss") else None),
+                    max_size=16 * 1024 * 1024,
+                    ping_interval=20,
+                    compression=None,
+                ) as ws:
+                    self._main_ws = ws
+
+                    def modes() -> dict[str, Any]:
+                        return {"type": "config", "listen_mode": self.listen_mode,
+                                "safety_mode": self.safety_mode, "annotate_only": self.annotate_only}
+
+                    if IS_MAC:  # Commands typed while offline must not run under the gateway's default modes.
+                        await ws.send(json.dumps(modes()))
+
+                    async def _sender():
+                        while not self._stop_all and self.session_active.is_set():
+                            try:
+                                epoch, item = await asyncio.to_thread(self.out_q.get, True, 0.15)
+                            except queue.Empty:
+                                continue
+                            if not self.session_active.is_set():
+                                break
+                            if epoch != self._speech_epoch and item.get("type") != "config":
+                                continue
+                            if IS_MAC and item.get("type") == "config":
+                                item = {**item, **modes()}  # It may have waited here since before a change.
+                            await ws.send(json.dumps(item, ensure_ascii=False))
+
+                    stask = asyncio.create_task(_sender())
+                    try:
+                        async for raw in ws:
+                            if not self.session_active.is_set():
+                                break
+                            msg = json.loads(raw)
+                            mtype = msg.get("type", "")
+                            if mtype == "ready":
+                                self._gateway_launch = bool(msg.get("local_app_routing"))
+                                if "max_lanes" in msg:
+                                    self.max_lanes = int(msg["max_lanes"])
+                                    self.sig_lanes.emit(0, self.max_lanes, [])
+                                self.enqueue(
+                                    {
+                                        "type": "config",
+                                        "listen_mode": self.listen_mode,
+                                        "safety_mode": self.safety_mode,
+                                        "annotate_only": self.annotate_only,
+                                        "max_lanes": self.max_lanes,
+                                    }
+                                )
+                                self.sig_state.emit("listening", "聆听中")
+                                n_back = msg.get("vllm_backends", 1)
+                                self.sig_log.emit(
+                                    f"已连接 QwenDive 服务 ({self.max_lanes}路并发 · {n_back}个vLLM后端)"
+                                )
+                            elif mtype == "lane_status":
+                                act_n = int(msg.get("active_count", 0))
+                                max_n = int(msg.get("max_lanes", self.max_lanes))
+                                self.active_lanes_count = act_n
+                                self.max_lanes = max_n
+                                self.sig_lanes.emit(act_n, max_n, msg.get("lanes") or [])
+                            elif mtype == "speculative_hint":
+                                stxt = str(msg.get("text", "")).strip()
+                                lid = str(msg.get("lane_id", ""))
+                                if stxt:
+                                    self.sig_log.emit(f"⚡ [句中预判 {lid}] 正在并行预热视觉推理: {stxt}")
+                            elif mtype == "state":
+                                self.sig_state.emit(msg.get("state", "listening"), msg.get("caption", "聆听中"))
+                            elif mtype == "transcript_final":
+                                t = msg.get("text", "").strip()
+                                if t:
+                                    self.sig_caption.emit(t)
+                            elif mtype == "annotate":
+                                self.sig_annotate.emit(
+                                    int(msg.get("x", 500)),
+                                    int(msg.get("y", 500)),
+                                    str(msg.get("label", "")),
+                                    str(msg.get("kind", "circle")),
+                                    int(msg.get("duration_ms", 2800)),
+                                    msg.get("bbox"),
+                                )
+                            elif mtype in ("callout", "callout_stream"):
+                                is_stream = (mtype == "callout_stream") or bool(msg.get("streaming", False))
+                                co_title = str(msg.get("title", "QwenDive"))
+                                co_txt = str(msg.get("text", ""))
+                                co_lane = str(msg.get("lane_id", ""))
+                                self.sig_callout.emit(
+                                    int(msg.get("x", 500)),
+                                    int(msg.get("y", 500)),
+                                    co_title,
+                                    co_txt,
+                                    bool(msg.get("circle", not is_stream)),
+                                    int(msg.get("duration_ms", 14000)),
+                                    co_lane,
+                                    is_stream,
+                                    msg.get("bbox"),
+                                )
+                                if co_txt and not is_stream:
+                                    self.sig_log.emit(f"✦ [{co_title}] {co_txt}")
+                            elif mtype == "quality_event":
+                                if msg.get("outcome") in {"unverified", "speech"}:
+                                    self.feedback.record(msg["outcome"])
+                            elif mtype == "steering_ack":
+                                stxt = str(msg.get("text", "")).strip()
+                                early_tag = "句中提前" if msg.get("early") else "实时"
+                                self.sig_caption.emit(f"收到 · {stxt[:16]}")
+                                self.sig_log.emit(f"🧭 [{early_tag}纠偏注入下一步] {stxt}")
+                            elif mtype == "capture_now":
+                                epoch = self._speech_epoch
+                                try:
+                                    b64, _ = await asyncio.to_thread(capture_frame_with_user_ink, [])
+                                except RuntimeError as exc:  # No screen permission on a Mac. Keep the session.
+                                    self.sig_log.emit(f"获取画面失败：{exc}")
+                                    continue
+                                ctx = await asyncio.to_thread(get_window_context, True)
+                                self.enqueue({"type": "frame", "image_b64": b64, "win_ctx": ctx}, epoch=epoch)
+                            elif mtype == "exec_batch":
+                                rid = msg.get("req_id", "")
+                                acts = msg.get("actions") or []
+                                mode_tag = str(msg.get("mode", "fast"))
+                                with self._speech_lock:
+                                    if self._awaiting_stop or not self.is_active or (IS_MAC and self.annotate_only):
+                                        continue  # Already in transit before the gateway saw Stop.
+                                    self.abort_ev.set()
+                                    self.abort_ev = threading.Event()
+                                    self._batch_id = rid
+
+                                async def _run_exec(
+                                    req_id: str = rid,
+                                    actions: list[dict[str, Any]] = acts,
+                                    sock: Any = ws,
+                                    mtg: str = mode_tag,
+                                    abort: threading.Event = self.abort_ev,
+                                    received: float = time.monotonic(),
+                                    budget: int = msg.get("budget_ms", MAX_BATCH_MS),
+                                    request_text: str = self._utterances.get(msg.get("utt_id", ""), ""),
+                                ) -> None:
+                                    res = await asyncio.to_thread(
+                                        execute_action_batch, actions, abort, self.subtasks, self.memory,
+                                        budget_ms=budget, received_at=received,
+                                    )
+                                    if not self.is_active or sock is not self._main_ws:
+                                        return
+                                    self.feedback.batch(actions, res)
+                                    if res.get("launch_status") in {"ambiguous", "not_found"}:
+                                        self.sig_callout.emit(500, 250, "本机应用", res["error"], False, 12000, "local-app", False, None)
+                                    # Persist trace to local SQLite episodic memory
+                                    try:
+                                        fg = (res.get("win_ctx") or {}).get("foreground_title", "")
+                                        im = await asyncio.to_thread(ImageGrab.grab, all_screens=False)
+                                        self.memory.record(
+                                            fg_window=fg,
+                                            user_text=request_text,
+                                            actions_summary=str(res.get("detail", "")),
+                                            mode=mtg,
+                                            pil_frame=im.convert("RGB"),
+                                        )
+                                    except Exception:
+                                        pass
+                                    try:
+                                        await sock.send(json.dumps({"type": "exec_result", "req_id": req_id, **res}, ensure_ascii=False))
+                                    except Exception:
+                                        pass
+
+                                asyncio.create_task(_run_exec())
+                            elif mtype == "cancel_batch":
+                                self._cancel_batch(msg.get("req_id", ""))
+                            elif mtype == "approval_request":
+                                self.sig_approval.emit(str(msg.get("summary", "敏感操作")))
+                            elif mtype == "approval_closed":
+                                self.sig_clear_approval.emit()
+                            elif mtype == "barge_in":
+                                if msg.get("reason") == "user_esc":
+                                    # Acknowledging a local stop must not discard the next sentence.
+                                    self._awaiting_stop = False
+                                    self.abort_ev.set()
+                                elif not self._awaiting_stop:
+                                    self._invalidate_speech()
+                                self.speaker.stop()
+                                self.sig_clear_approval.emit()
+                            elif mtype == "speak_text":
+                                txt = str(msg.get("text", "")).strip()
+                                if txt:
+                                    # DEFAULT SILENT: display reply cleanly on pill + log; speak ONLY if user opted in!
+                                    if self.voice_reply_enabled:
+                                        self.sig_state.emit("speaking", txt)
+                                        self.speaker.speak(txt)
+                                    else:
+                                        self.sig_state.emit("listening", txt)
+                                        self.sig_log.emit(f"[QwenDive 回复 · 静音模式] {txt}")
+                                    request_text = self._utterances.get(msg.get("utt_id", ""), "")
+                                    if request_text:
+                                        fg = get_window_context(include_uia=False).get("foreground_title", "")
+                                        self.memory.record(fg_window=fg, user_text=request_text, ai_reply=txt, mode="qa")
+                            elif mtype == "tts_audio":
+                                ab64 = str(msg.get("audio_b64", ""))
+                                mime = str(msg.get("mime", "audio/wav"))
+                                txt = str(msg.get("text", "")).strip()
+                                if self.voice_reply_enabled:
+                                    if txt:
+                                        self.sig_state.emit("speaking", txt)
+                                    if ab64:
+                                        import base64 as _b64
+                                        try:
+                                            raw_audio = _b64.b64decode(ab64)
+                                            if hasattr(self.speaker, "play_audio"):
+                                                self.speaker.play_audio(raw_audio, mime)
+                                            else:
+                                                def _play_fallback(data=raw_audio, m=mime):
+                                                    self._on_speaker_state(True)
+                                                    try:
+                                                        x, sr = _decode_tts_audio(data, m)
+                                                        if len(x):
+                                                            sd.play(x, sr, blocking=True)
+                                                    except Exception:
+                                                        pass
+                                                    finally:
+                                                        self._on_speaker_state(False)
+                                                threading.Thread(target=_play_fallback, daemon=True).start()
+                                        except Exception:
+                                            pass
+                                else:
+                                    if txt:
+                                        self.sig_state.emit("listening", txt)
+                                        self.sig_log.emit(f"[QwenDive 回复 · 静音模式] {txt}")
+                                    self.enqueue({"type": "tts_state", "playing": False})
+                                if txt:
+                                    request_text = self._utterances.get(msg.get("utt_id", ""), "")
+                                    if request_text:
+                                        fg = get_window_context(include_uia=False).get("foreground_title", "")
+                                        self.memory.record(fg_window=fg, user_text=request_text, ai_reply=txt, mode="qa")
+                            elif mtype == "command_confirmed":
+                                uid = str(msg.get("utt_id", ""))
+                                if uid and self.edge_asr.voiceprint.confirm_owner_utterance(uid):
+                                    self.sig_voiceprint_status.emit(True, self.edge_asr.voiceprint.status_label)
+                                    self.sig_log.emit(f"🔐 声纹自动学习更新：{self.edge_asr.voiceprint.status_label}")
+                            elif mtype == "queued":
+                                qtxt = str(msg.get("text", "")).strip()
+                                qlen = int(msg.get("queue_len", 1))
+                                self.sig_caption.emit(f"接下来 · {qtxt[:16]}")
+                                self.sig_log.emit(f"📝 [待办 #{qlen}] 执行中已记录下一句：{qtxt}")
+                            elif mtype == "ignored":
+                                self.sig_ignored.emit(str(msg.get("text", "")), str(msg.get("reason", "旁白")))
+                    finally:
+                        self.abort_ev.set()
+                        self._awaiting_stop = False
+                        self._gateway_launch = False
+                        self.active_lanes_count = 0
+                        stask.cancel()
+                        self._main_ws = None
+            except Exception:
+                import traceback; traceback.print_exc()
+                self._main_ws = None
+                if self.session_active.is_set():
+                    self.sig_state.emit("idle", "重连中...")
+                    await asyncio.sleep(1.5)
+
+
+# ---- Custom 7-Lobe QwenDive Tray Icon (Standby Slate vs Active Sky-Blue + Green Dot!) ----
+def make_qwendive_tray_icon(active: bool = False) -> QtGui.QIcon:
+    pm = QtGui.QPixmap(64, 64)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    cx, cy = 32.0, 32.0
+    cloud = QtGui.QPainterPath()
+    for i in range(97):
+        th = (i / 96.0) * math.pi * 2.0
+        r = 23.0 + 2.6 * math.cos(7.0 * th)
+        px, py = cx + math.cos(th) * r, cy + math.sin(th) * r
+        if i == 0:
+            cloud.moveTo(px, py)
+        else:
+            cloud.lineTo(px, py)
+    cloud.closeSubpath()
+    grad = QtGui.QRadialGradient(cx - 5, cy - 6, 28)
+    if active:
+        grad.setColorAt(0.0, QtGui.QColor(255, 255, 255))
+        grad.setColorAt(0.45, QtGui.QColor(186, 230, 253))
+        grad.setColorAt(0.85, QtGui.QColor(56, 189, 248))
+        grad.setColorAt(1.0, QtGui.QColor(99, 102, 241))
+    else:
+        grad.setColorAt(0.0, QtGui.QColor(226, 232, 240))
+        grad.setColorAt(0.65, QtGui.QColor(148, 163, 184))
+        grad.setColorAt(1.0, QtGui.QColor(71, 85, 105))
+    p.setBrush(grad)
+    p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 2.0))
+    p.drawPath(cloud)
+    tri = QtGui.QPainterPath()
+    tri.moveTo(cx - 6.0, cy - 7.0)
+    tri.lineTo(cx + 8.0, cy - 1.5)
+    tri.lineTo(cx + 1.5, cy + 2.0)
+    tri.lineTo(cx - 1.5, cy + 8.0)
+    tri.closeSubpath()
+    p.setBrush(QtGui.QColor(15, 23, 42))
+    p.setPen(QtCore.Qt.NoPen)
+    p.drawPath(tri)
+    if active:
+        p.setBrush(QtGui.QColor(34, 197, 94))
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 2.5))
+        p.drawEllipse(QtCore.QPointF(51, 51), 8.5, 8.5)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+# ---- QwenDive Background Control & Telemetry Console ----
+class QwenDiveConsole(QtWidgets.QWidget):
+    def __init__(self, on_toggle_active, on_enroll_vp, on_toggle_draw, on_recenter, on_quit, on_open_settings=None):
+        super().__init__()
+        self.setWindowTitle("QwenDive (千跃) · 后台控制台")
+        self.setWindowIcon(make_qwendive_tray_icon(False))
+        self.resize(520, 350)
+        self.setStyleSheet(
+            "QWidget { background: #0B0F19; color: #E2E8F0; font-family: 'Microsoft YaHei UI'; }"
+            "QPlainTextEdit { background: #111827; color: #CBD5E1; border: 1px solid #1E293B; border-radius: 8px; padding: 6px; font: 12px 'Consolas'; }"
+            "QPushButton { background: #1E293B; color: #F8FAFC; border: 1px solid #334155; border-radius: 8px; padding: 6px 11px; font: 600 11.5px 'Microsoft YaHei UI'; }"
+            "QPushButton:hover { background: #334155; }"
+        )
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        top = QtWidgets.QHBoxLayout()
+        hdr = QtWidgets.QLabel("QwenDive (千跃) · 桌面助手")
+        hdr.setStyleSheet("font: 700 13.5px 'Microsoft YaHei UI'; color: #38BDF8;")
+        self.badge = QtWidgets.QLabel("● 待机中 (已关麦/已关屏)")
+        self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
+        top.addWidget(hdr)
+        top.addStretch(1)
+        top.addWidget(self.badge)
+        lay.addLayout(top)
+
+        self.sub_info = QtWidgets.QLabel("端侧引擎：SenseVoice-int8 · CAM++ 声纹锁 · UIA 控件树 · 本地 SQLite 记忆")
+        self.sub_info.setStyleSheet("font: 11px 'Microsoft YaHei UI'; color: #64748B;")
+        lay.addWidget(self.sub_info)
+
+        self.log_box = QtWidgets.QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        lay.addWidget(self.log_box, 1)
+
+        if IS_MAC:
+            self.command_box = QtWidgets.QLineEdit()
+            self.command_box.setPlaceholderText("唤醒后输入指令，按回车发送。可随时输入“停一下”或“不对，换成右边”。")
+            self.command_box.setStyleSheet("QLineEdit { padding:9px; border:1px solid #334155; border-radius:8px; }")
+            lay.addWidget(self.command_box)
+            options = QtWidgets.QHBoxLayout()
+            self.text_only = QtWidgets.QCheckBox("仅文字输入（关麦）")
+            self.guide = QtWidgets.QCheckBox("仅画圈指路")
+            self.strict = QtWidgets.QCheckBox("每步确认")
+            for option in (self.text_only, self.guide, self.strict):
+                options.addWidget(option)
+            lay.addLayout(options)
+
+        row = QtWidgets.QHBoxLayout()
+        self.btn_toggle = QtWidgets.QPushButton("🎙️ 唤醒 QwenDive")
+        self.btn_toggle.setStyleSheet("background:#0284C7; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+        self.btn_toggle.clicked.connect(on_toggle_active)
+
+        self.btn_vp = QtWidgets.QPushButton("🔇 语音回复:关(默认)")
+        self.btn_vp.clicked.connect(on_enroll_vp)
+
+        btn_draw = QtWidgets.QPushButton("✏️ 屏幕画笔 (⌥D)" if IS_MAC else "✏️ 屏幕画笔 (Alt+D)")
+        btn_draw.clicked.connect(on_toggle_draw)
+
+        btn_center = QtWidgets.QPushButton("🎯 居中")
+        btn_center.clicked.connect(on_recenter)
+
+        row_btns = [self.btn_toggle, self.btn_vp, btn_draw, btn_center]
+        if on_open_settings is not None:
+            btn_settings = QtWidgets.QPushButton("⚙️ 配置")
+            btn_settings.setToolTip("打开可视化配置中心（无需手动编辑 .env）")
+            btn_settings.clicked.connect(on_open_settings)
+            row_btns.append(btn_settings)
+
+        btn_quit = QtWidgets.QPushButton("✕ 退出")
+        btn_quit.setStyleSheet("background:#DC2626; color:#FFFFFF; border:none; border-radius:8px; padding:6px 12px; font:600 12px 'Microsoft YaHei UI';")
+        btn_quit.clicked.connect(on_quit)
+        row_btns.append(btn_quit)
+
+        for b in row_btns:
+            row.addWidget(b)
+        lay.addLayout(row)
+
+    def set_active_ui(self, active: bool):
+        if active:
+            self.badge.setText("● 已唤醒 (本地语音+2卡大脑)")
+            self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #34D399;")
+            self.btn_toggle.setText("💤 休眠关麦")
+            self.btn_toggle.setStyleSheet("background:#475569; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+        else:
+            self.badge.setText("● 待机中 (已关麦/已关屏)")
+            self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
+            self.btn_toggle.setText("🎙️ 唤醒 QwenDive")
+            self.btn_toggle.setStyleSheet("background:#0284C7; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        exclude_hwnd_from_capture(int(self.winId()))
+
+    def closeEvent(self, ev):
+        ev.ignore()
+        self.hide()
+
+    def append_log(self, msg: str):
+        ts = time.strftime("%H:%M:%S")
+        self.log_box.appendPlainText(f"[{ts}] {msg}")
+
+
+# ---- Zero-Drift 1:1 Skydive Minimal Head-Unit for QwenDive (千跃) ----
+class QwenDiveHeadUnit(QtWidgets.QWidget):
+    FIXED_WIDTH = 340
+
+    def __init__(self, worker: QwenDiveWorker, overlay: QwenDiveOverlay):
+        super().__init__()
+        self.worker = worker
+        self.overlay = overlay
+        self._drag_pos: QtCore.QPoint | None = None
+
+        self.setWindowTitle("QwenDive")
+        if IS_LINUX:
+            self.setWindowFlags(
+                QtCore.Qt.Window
+                | QtCore.Qt.FramelessWindowHint
+                | QtCore.Qt.WindowStaysOnTopHint
+                | QtCore.Qt.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        else:
+            self.setWindowFlags(QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.Tool)
+        if IS_MAC:
+            # Stay visible, and never take the focus from the app being controlled.
+            self.setWindowFlag(QtCore.Qt.WindowDoesNotAcceptFocus)
+            for window in (self, overlay):
+                window.setAttribute(QtCore.Qt.WA_MacAlwaysShowToolWindow)
+                window.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(self.FIXED_WIDTH)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(6, 2, 6, 6)
+        root.setSpacing(5)
+        root.setAlignment(QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop)
+
+        self.orb = QwenDiveOrb()
+        root.addWidget(self.orb, 0, QtCore.Qt.AlignHCenter)
+
+        self.pill = QtWidgets.QFrame()
+        self.pill.setFixedHeight(32)
+        self.pill.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Fixed)
+        self.pill.setStyleSheet(
+            "QFrame { background: rgba(12, 12, 16, 232); border: 1px solid rgba(255, 255, 255, 42); border-radius: 16px; }"
+        )
+        pl = QtWidgets.QHBoxLayout(self.pill)
+        pl.setContentsMargins(14, 0, 5, 0)
+        pl.setSpacing(10)
+
+        self.status_lbl = QtWidgets.QLabel("聆听中")
+        self.status_lbl.setStyleSheet(
+            "color: #F8FAFC; font: 600 12.5px 'Microsoft YaHei UI'; border: none; background: transparent;"
+        )
+        self.status_lbl.setMaximumWidth(260)
+        pl.addWidget(self.status_lbl)
+
+        self.stop_btn = MinimalStopButton()
+        self.stop_btn.clicked.connect(self._on_stop_clicked)
+        pl.addWidget(self.stop_btn)
+        root.addWidget(self.pill, 0, QtCore.Qt.AlignHCenter)
+
+        self.approval_bar = QtWidgets.QFrame()
+        self.approval_bar.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Fixed)
+        self.approval_bar.setStyleSheet(
+            "QFrame { background: rgba(14, 14, 20, 240); border: 1px solid rgba(245, 158, 11, 190); border-radius: 14px; }"
+        )
+        al = QtWidgets.QHBoxLayout(self.approval_bar)
+        al.setContentsMargins(12, 4, 8, 4)
+        al.setSpacing(8)
+        self.approval_lbl = QtWidgets.QLabel("确认执行？")
+        self.approval_lbl.setStyleSheet("color: #FDE68A; font: 600 12px 'Microsoft YaHei UI'; border: none;")
+        b_ok = QtWidgets.QPushButton("批准")
+        b_ok.setStyleSheet("background:#22C55E; color:#052E16; font:bold 11.5px 'Microsoft YaHei UI'; border-radius:9px; padding:3px 10px; border:none;")
+        b_ok.clicked.connect(lambda: self._decide(True))
+        b_no = QtWidgets.QPushButton("拒绝")
+        b_no.setStyleSheet("background:#334155; color:#F8FAFC; font:bold 11.5px 'Microsoft YaHei UI'; border-radius:9px; padding:3px 10px; border:none;")
+        b_no.clicked.connect(lambda: self._decide(False))
+        al.addWidget(self.approval_lbl)
+        al.addWidget(b_ok)
+        al.addWidget(b_no)
+        self.approval_bar.hide()
+        root.addWidget(self.approval_bar, 0, QtCore.Qt.AlignHCenter)
+
+        self.console = QwenDiveConsole(
+            self.toggle_session,
+            self._toggle_voice_reply,
+            self.toggle_draw_mode,
+            self.recenter_top,
+            self.quit_app,
+            on_open_settings=self._show_settings,
+        )
+        self._icon_standby = make_qwendive_tray_icon(active=False)
+        self._icon_active = make_qwendive_tray_icon(active=True)
+        self._setup_tray()
+
+        worker.sig_state.connect(self._on_state)
+        worker.sig_caption.connect(self._on_caption)
+        worker.sig_partial.connect(self._on_partial)
+        worker.sig_log.connect(self.console.append_log)
+        worker.sig_annotate.connect(self.overlay.add_annotation)
+        worker.sig_callout.connect(self.overlay.add_callout)
+        worker.sig_lanes.connect(self._on_lanes_update)
+        worker.sig_approval.connect(self._on_approval)
+        worker.sig_clear_approval.connect(self._hide_approval)
+        worker.sig_rms.connect(self._on_rms)
+        worker.sig_ignored.connect(self._on_ignored)
+        worker.sig_toggle_draw.connect(self.toggle_draw_mode)
+        worker.sig_cancel_draw.connect(overlay.cancel_drawing)
+        worker.sig_voiceprint_status.connect(self._on_vp_status)
+        if IS_LINUX:
+            worker.sig_set_clipboard.connect(self._on_set_clipboard, QtCore.Qt.BlockingQueuedConnection)
+            _lx.register_clipboard_setter(lambda s: worker.sig_set_clipboard.emit(s))
+        overlay.sig_user_drew.connect(self._on_user_drew)
+
+        self._position_top_center()
+        self._refresh_sub_info()
+        self.console.append_log("QwenDive (千跃) 已在右下角待机（默认静音回复 · 自适应声纹免录入 · 操作中可以继续说话）。")
+        if IS_MAC:
+            self.console.command_box.textChanged.connect(lambda text: setattr(worker, "drafting", bool(text)))
+            self.console.command_box.returnPressed.connect(self._submit)
+            # Accessibility clients toggle a checkbox without "clicked". Follow the visible state instead.
+            self.console.text_only.toggled.connect(lambda on: setattr(worker, "mic_muted", on))
+            self.console.guide.toggled.connect(lambda on: on != worker.annotate_only and self._toggle_annotate())
+            self.console.strict.toggled.connect(
+                lambda on: on != (worker.safety_mode == "strict") and self._toggle_safety())
+            self.console.append_log("首次试用建议勾选「仅画圈指路」。说「停一下」或双击 Esc 停止。")
+
+    def _submit(self) -> None:
+        line = self.console.command_box.text().strip()
+        if not self.worker.is_active:
+            self.console.append_log("请先唤醒千跃，再输入指令。")
+        elif line:
+            self.console.command_box.clear()
+            self.console.hide()
+            self.worker.submit_text(line)
+
+    def _toggle_safety(self) -> None:
+        self.worker.safety_mode = "smart" if self.worker.safety_mode == "strict" else "strict"
+        self.worker.enqueue({"type": "config", "safety_mode": self.worker.safety_mode})
+        if IS_MAC:
+            self.console.strict.setChecked(self.worker.safety_mode == "strict")
+
+    def _refresh_sub_info(self):
+        vp_str = self.worker.edge_asr.voiceprint.status_label
+        tts_str = "语音播报:开" if self.worker.voice_reply_enabled else "静音"
+        mic_str = "耳机模式" if self.worker.duplex_always_listen else "防回声"
+        self.console.sub_info.setText(
+            f"自动并发:{self.worker.active_lanes_count}/{self.worker.max_lanes}路 · {tts_str} · {mic_str} · 声纹:{vp_str} · 记忆:{self.worker.memory.count()}条"
+        )
+
+    def _setup_tray(self):
+        self.tray = QtWidgets.QSystemTrayIcon(self._icon_standby, self)
+        self.tray.setToolTip("QwenDive (千跃) · 待机中 (默认不说话 · 左键点击唤醒)")
+        tmenu = QtWidgets.QMenu()
+        tmenu.setStyleSheet(
+            "QMenu { background: #11131A; color: #F1F5F9; border: 1px solid #334155; border-radius: 8px; padding: 4px; font: 12px 'Microsoft YaHei UI'; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background: #1E293B; }"
+        )
+        self._tray_wake_act = tmenu.addAction("🎙️ 唤醒 QwenDive (开启语音与画面)")
+        self._tray_wake_act.triggered.connect(self.toggle_session)
+        tmenu.addAction("✏️ 屏幕画笔圈选 (⌥D)" if IS_MAC else "✏️ 屏幕画笔圈选 (Alt+D)").triggered.connect(self.toggle_draw_mode)
+        tmenu.addAction("🎯 悬浮球回顶部居中").triggered.connect(self.recenter_top)
+        tmenu.addAction("📊 打开后台控制台").triggered.connect(self._show_console)
+        tmenu.addAction("⚙️ 可视化配置中心 (.env)…").triggered.connect(self._show_settings)
+        tmenu.addAction("本机反馈记录…").triggered.connect(self._show_feedback)
+        tmenu.addSeparator()
+        self._tray_tts_act = tmenu.addAction("🔇 语音播报：已关闭(默认不说话 · 点此开启)")
+        self._tray_tts_act.triggered.connect(self._toggle_voice_reply)
+        self._tray_duplex_act = tmenu.addAction(
+            f"🎧 耳机模式：{'已开启(播报时免锁麦)' if self.worker.duplex_always_listen else '已关闭(防扬声器回声)'}"
+        )
+        self._tray_duplex_act.triggered.connect(self._toggle_duplex_mic)
+        self._tray_lanes_act = tmenu.addAction(f"🔀 自动并发上限：{self.worker.max_lanes} 路 (自动按需扩容)")
+        self._tray_lanes_act.triggered.connect(self._cycle_max_lanes)
+        self._tray_listen_act = tmenu.addAction("🧠 触发模式：智能辨别 (点此切换)")
+        self._tray_listen_act.triggered.connect(self._cycle_listen_mode)
+        self._tray_vp_act = tmenu.addAction(f"🔐 自适应声纹：{self.worker.edge_asr.voiceprint.status_label}")
+        self._tray_vp_act.triggered.connect(self.worker.toggle_adaptive_voiceprint)
+        tmenu.addAction("🔄 重置自适应声纹").triggered.connect(self.worker.reset_adaptive_voiceprint)
+        self._tray_ann_act = tmenu.addAction("⭕ 仅画圈指路 (不碰鼠标)")
+        self._tray_ann_act.triggered.connect(self._toggle_annotate)
+        if IS_MAC:
+            tmenu.addAction("申请屏幕录制权限…").triggered.connect(lambda: mac.native("requestScreen"))
+            tmenu.addAction("申请辅助功能权限…").triggered.connect(lambda: mac.native("requestAX"))
+        elif is_client_admin():
+            adm_act = tmenu.addAction("🛡️ 权限：管理员模式（可控制管理员窗口）")
+            adm_act.setEnabled(False)
+        else:
+            tmenu.addAction("🛡️ 以管理员身份重启（控制管理员/游戏平台窗口）").triggered.connect(self.relaunch_as_admin)
+        tmenu.addSeparator()
+        tmenu.addAction("✕ 退出 QwenDive").triggered.connect(self.quit_app)
+        self.tray.setContextMenu(tmenu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _toggle_voice_reply(self):
+        self.worker.voice_reply_enabled = not self.worker.voice_reply_enabled
+        if not self.worker.voice_reply_enabled:
+            self.worker.speaker.stop()
+        self._tray_tts_act.setText(
+            "🔊 语音播报：已开启 (点此切回静音)" if self.worker.voice_reply_enabled else "🔇 语音播报：已关闭(默认不说话 · 点此开启)"
+        )
+        self.console.btn_vp.setText("🔊 语音回复:开" if self.worker.voice_reply_enabled else "🔇 语音回复:关(默认)")
+        self._refresh_sub_info()
+        self.console.append_log("🔊 已开启 QwenDive 语音播报。" if self.worker.voice_reply_enabled else "🔇 已切回默认静音模式（QwenDive 不说话，仅文字+动作）。")
+
+    def _toggle_duplex_mic(self):
+        self.worker.duplex_always_listen = not self.worker.duplex_always_listen
+        self._tray_duplex_act.setText(
+            f"🎧 耳机模式：{'已开启(播报时免锁麦)' if self.worker.duplex_always_listen else '已关闭(防扬声器回声)'}"
+        )
+        self._refresh_sub_info()
+        self.console.append_log(
+            "🎧 已开启耳机模式：播报期间保持正常音量收音，可边听边问触发多路并行！"
+            if self.worker.duplex_always_listen
+            else "🛡️ 已切回扬声器防回声模式（播报期间需提高音量打断）。"
+        )
+
+    def _cycle_max_lanes(self):
+        order = (8, 6, 4, 2)
+        cur = self.worker.max_lanes
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else 8
+        self.worker.max_lanes = nxt
+        self.worker.enqueue({"type": "config", "max_lanes": nxt})
+        self._tray_lanes_act.setText(f"🔀 自动并发上限：{nxt} 路 (自动按需扩容)")
+        self._refresh_sub_info()
+        self.console.append_log(f"🔀 已调整并发上限 -> {nxt} 路（默认自动按需扩容）")
+        if self.worker.is_active:
+            self._on_caption(f"⚡ 自动并发上限: {nxt} 路")
+
+    def _on_lanes_update(self, active_count: int, max_lanes: int, lanes: list):
+        self.worker.active_lanes_count = active_count
+        self.worker.max_lanes = max_lanes
+        self._tray_lanes_act.setText(f"🔀 自动并发上限：{max_lanes} 路 (自动按需扩容)")
+        self._refresh_sub_info()
+
+    def set_session_active(self, active: bool):
+        if active:
+            self.worker.set_active(True)
+            self.overlay.set_state("listening")
+            self.overlay.show()
+            self.recenter_top()
+            self.tray.setIcon(self._icon_active)
+            self.tray.setToolTip("QwenDive (千跃) · 语音操控中 (左键点击休眠关麦)")
+            self._tray_wake_act.setText("💤 休眠回托盘 (关闭麦克风与录屏)")
+            self.console.set_active_ui(True)
+            self.console.append_log("已唤醒 QwenDive：端侧 SenseVoice + 2-GPU Qwen4 大脑就绪。")
+        else:
+            self.overlay.set_draw_mode(False)
+            self.worker.set_active(False)
+            self.overlay.clear_annotations()
+            self.overlay.hide()
+            self.hide()
+            self.tray.setIcon(self._icon_standby)
+            self.tray.setToolTip("QwenDive (千跃) · 待机中 (已关麦/已关屏 · 左键点击唤醒)")
+            self._tray_wake_act.setText("🎙️ 唤醒 QwenDive (开启语音与画面)")
+            self.console.set_active_ui(False)
+            self.console.append_log("已休眠回右下角托盘：麦克风句柄已关闭，录屏已停止。")
+
+    def toggle_session(self):
+        self.set_session_active(not self.worker.is_active)
+
+    def toggle_draw_mode(self):
+        if not self.worker.is_active:
+            self.set_session_active(True)
+        new_m = not self.overlay.draw_mode
+        self.overlay.set_draw_mode(new_m)
+        if new_m:
+            if IS_MAC:
+                self.console.hide()  # It may cover the target.
+            self._on_caption("✏️ 拖动鼠标红笔圈选 (松开即完成)")
+            self.console.append_log("✏️ 已开启双向红笔圈选模式（按住左键圈出目标，右键或 Esc 退出）")
+        else:
+            self._on_caption("聆听中")
+
+    def _on_user_drew(self, n_strokes: int):
+        if n_strokes > 0:
+            self._on_caption(f"✏️ 已圈选({n_strokes}笔) · 请直接说话")
+
+    def _on_vp_status(self, ok: bool, msg: str):
+        self._tray_vp_act.setText(f"🔐 自适应声纹：{msg}")
+        self._refresh_sub_info()
+
+    def _on_set_clipboard(self, text: str):
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+
+    def _on_tray_activated(self, reason):
+        if reason == QtWidgets.QSystemTrayIcon.Trigger:
+            self.toggle_session()
+        elif reason == QtWidgets.QSystemTrayIcon.DoubleClick:
+            self._show_console()
+
+    def _show_settings(self):
+        dialog = SettingsDialog(on_saved=self._on_settings_saved, parent=self)
+        dialog.exec_()
+        dialog.deleteLater()
+
+    def _on_settings_saved(self, vals: dict[str, str], changed: set[str]):
+        if not changed:
+            return
+        new_server = vals.get("QWENDIVE_SERVER", "").strip()
+        new_token = vals.get("QWENDIVE_TOKEN", "").strip()
+        conn_changed = False
+        if new_server and new_server != self.worker.server_wss:
+            self.worker.server_wss = new_server
+            conn_changed = True
+        if new_token and new_token != self.worker.token:
+            self.worker.token = new_token
+            conn_changed = True
+        if "QWENDIVE_MAX_LANES" in changed:
+            try:
+                lanes = max(1, min(8, int(vals["QWENDIVE_MAX_LANES"])))
+                self.worker.max_lanes = lanes
+                self.worker.enqueue({"type": "config", "max_lanes": lanes})
+                self._tray_lanes_act.setText(f"🔀 自动并发上限：{lanes} 路 (自动按需扩容)")
+                self._refresh_sub_info()
+            except ValueError:
+                pass
+        if conn_changed and self.worker.is_active:
+            self.console.append_log("⚙️ 检测到网关地址/密钥变更，正在自动重连新配置…")
+            self.worker.set_active(False)
+            QtCore.QTimer.singleShot(250, lambda: self.worker.set_active(True))
+        if changed & GATEWAY_ONLY_KEYS:
+            self.console.append_log("⚙️ 配置已写入 .env（修改了网关/模型参数，若网关正在运行请重启网关使其加载新配置）。")
+        else:
+            self.console.append_log("⚙️ 配置已写入 .env 并已热更新到当前客户端。")
+
+    def _show_feedback(self):
+        dialog = FeedbackDialog(self.worker.feedback, self)
+        dialog.exec_()
+        dialog.deleteLater()
+
+    def _show_console(self):
+        self.console.showNormal()
+        self.console.show()
+        self.console.raise_()
+        self.console.activateWindow()
+
+    def _cycle_listen_mode(self):
+        order = ("smart", "wake", "always")
+        labels = {
+            "smart": "🧠 触发模式：智能辨别 (只执行对我说的话)",
+            "wake": "🔔 触发模式：唤醒词模式 (需喊 QwenDive/千跃)",
+            "always": "⚡ 触发模式：自由全听 (每句都执行)",
+        }
+        self.worker.listen_mode = order[(order.index(self.worker.listen_mode) + 1) % len(order)]
+        self.worker.enqueue({"type": "config", "listen_mode": self.worker.listen_mode})
+        self._tray_listen_act.setText(labels[self.worker.listen_mode])
+        self.console.append_log(f"切换模式 -> {labels[self.worker.listen_mode]}")
+        if self.worker.is_active:
+            self._on_caption({"smart": "智能辨别模式", "wake": "唤醒词模式", "always": "自由全听模式"}[self.worker.listen_mode])
+
+    def _on_ignored(self, text: str, reason: str):
+        self.orb.state = "listening"
+        self.overlay.set_state("listening")
+        self.console.append_log(f"[已忽略 · {reason}] {text}")
+        self.status_lbl.setText(f"已忽略({reason[:9]})")
+        self.pill.adjustSize()
+        QtCore.QTimer.singleShot(1100, self._restore_listening_label)
+
+    def _restore_listening_label(self):
+        if self.worker.is_active and self.orb.state == "listening" and self.status_lbl.text().startswith("已忽略"):
+            self.status_lbl.setText("聆听中")
+            self.pill.adjustSize()
+
+    def _toggle_annotate(self):
+        if IS_MAC:
+            self.worker.trigger_stop()  # An action already waiting for approval must not run in guide mode.
+        self.worker.annotate_only = not self.worker.annotate_only
+        self.worker.enqueue({"type": "config", "annotate_only": self.worker.annotate_only})
+        if IS_MAC:
+            self.console.guide.setChecked(self.worker.annotate_only)
+        self._tray_ann_act.setText("🎯 切回实控电脑" if self.worker.annotate_only else "⭕ 仅画圈指路 (不碰鼠标)")
+        self._on_caption("仅画圈指路" if self.worker.annotate_only else "聆听中")
+
+    def quit_app(self):
+        self.worker.shutdown()
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        QtWidgets.QApplication.quit()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        exclude_hwnd_from_capture(int(self.winId()))
+
+    def _position_top_center(self):
+        self.adjustSize()
+        geo = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        if IS_LINUX:
+            x = geo.right() - self.FIXED_WIDTH - 14
+            y = geo.bottom() - max(118, self.sizeHint().height()) - 14
+        else:
+            x = geo.x() + (geo.width() - self.FIXED_WIDTH) // 2
+            y = geo.y() + 8
+        self.move(x, y)
+
+    def recenter_top(self):
+        self._position_top_center()
+        if self.worker.is_active:
+            self.show()
+            self.raise_()
+
+    def _sync_height_only(self):
+        self.layout().activate()
+        self.setFixedHeight(max(112, self.sizeHint().height()))
+
+    def mousePressEvent(self, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            self._drag_pos = ev.globalPos() - self.frameGeometry().topLeft()
+        elif ev.button() == QtCore.Qt.RightButton:
+            self._show_context_menu(ev.globalPos())
+
+    def mouseMoveEvent(self, ev):
+        if self._drag_pos is not None and (ev.buttons() & QtCore.Qt.LeftButton):
+            target = ev.globalPos() - self._drag_pos
+            geo = QtWidgets.QApplication.primaryScreen().availableGeometry()
+            cx = max(geo.left() - self.FIXED_WIDTH // 2 + 40, min(geo.right() - self.FIXED_WIDTH // 2 - 40, target.x()))
+            cy = max(geo.top(), min(geo.bottom() - 80, target.y()))
+            self.move(cx, cy)
+
+    def mouseReleaseEvent(self, _ev):
+        self._drag_pos = None
+
+    def _show_context_menu(self, gpos: QtCore.QPoint):
+        menu = QtWidgets.QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #11131A; color: #F1F5F9; border: 1px solid #334155; border-radius: 8px; padding: 4px; font: 12px 'Microsoft YaHei UI'; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; }"
+            "QMenu::item:selected { background: #1E293B; }"
+        )
+        act_sleep = menu.addAction("💤 休眠回托盘 (关闭麦克风与录屏)")
+        act_draw = menu.addAction("✏️ 屏幕红笔圈选 (⌥D)" if IS_MAC else "✏️ 屏幕红笔圈选 (Alt+D)")
+        act_center = menu.addAction("🎯 回到顶部居中")
+        act_console = menu.addAction("📊 打开后台控制台")
+        act_settings = menu.addAction("⚙️ 可视化配置中心 (.env)…")
+        act_feedback = menu.addAction("本机反馈记录…")
+        menu.addSeparator()
+        act_tts = menu.addAction("🔊 关闭语音播报(切回静音)" if self.worker.voice_reply_enabled else "🔇 开启语音播报(默认静音)")
+        act_duplex = menu.addAction("🎧 关闭耳机模式" if self.worker.duplex_always_listen else "🎧 开启耳机模式(边听边问)")
+        act_lanes = menu.addAction(f"🔀 自动并发上限：{self.worker.max_lanes} 路 → 调整(8/6/4/2)")
+        act_listen = menu.addAction(
+            {"smart": "🧠 触发：智能辨别 → 切唤醒词", "wake": "🔔 触发：唤醒词 → 切自由全听", "always": "⚡ 触发：自由全听 → 切智能辨别"}[self.worker.listen_mode]
+        )
+        act_vp = menu.addAction(f"🔐 自适应声纹({self.worker.edge_asr.voiceprint.status_label}) · 点击开关")
+        act_ann = menu.addAction("🎯 切回实控电脑" if self.worker.annotate_only else "⭕ 仅画圈指路 (不碰鼠标)")
+        act_safe = menu.addAction("🛡️ 切回智能安全" if self.worker.safety_mode == "strict" else "🛡️ 切为每步确认")
+        act_admin = None
+        if IS_WIN and not is_client_admin():
+            act_admin = menu.addAction("🛡️ 以管理员身份重启（支持控制管理员窗口）")
+        menu.addSeparator()
+        act_quit = menu.addAction("✕ 退出 QwenDive")
+
+        chosen = menu.exec_(gpos)
+        if chosen == act_sleep:
+            self.set_session_active(False)
+        elif chosen == act_draw:
+            self.toggle_draw_mode()
+        elif chosen == act_center:
+            self.recenter_top()
+        elif chosen == act_console:
+            self._show_console()
+        elif chosen == act_settings:
+            self._show_settings()
+        elif chosen == act_feedback:
+            self._show_feedback()
+        elif chosen == act_tts:
+            self._toggle_voice_reply()
+        elif chosen == act_duplex:
+            self._toggle_duplex_mic()
+        elif chosen == act_lanes:
+            self._cycle_max_lanes()
+        elif chosen == act_listen:
+            self._cycle_listen_mode()
+        elif chosen == act_vp:
+            self.worker.toggle_adaptive_voiceprint()
+        elif chosen == act_ann:
+            self._toggle_annotate()
+        elif chosen == act_safe:
+            self._toggle_safety()
+        elif act_admin is not None and chosen == act_admin:
+            self.relaunch_as_admin()
+        elif chosen == act_quit:
+            self.quit_app()
+
+    def relaunch_as_admin(self):
+        """Relaunch QwenDive elevated via official Windows UAC prompt so UIPI allows controlling admin apps."""
+        def _do_launch():
+            try:
+                script = str(Path(__file__).resolve())
+                py_exe = Path(sys.executable)
+                pyw = py_exe.with_name("pythonw.exe")
+                exe = str(pyw if pyw.exists() else py_exe)
+                cmd_parts = [script, "--server", self.worker.server_wss, "--token", self.worker.token, "--wake"]
+                models_dir = os.environ.get("QWENDIVE_MODELS_DIR", "")
+                if models_dir:
+                    cmd_parts += ["--models-dir", models_dir]
+                cmd_parts += ["--max-lanes", str(self.worker.max_lanes)]
+                params = subprocess.list2cmdline(cmd_parts)
+                rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(Path.cwd()), 1)
+                if rc > 32:
+                    self.quit_app()
+                else:
+                    self.console.append_log("⚠️ 已取消管理员权限提权（普通权限无法点击管理员运行的窗口）。")
+            except Exception as e:
+                self.console.append_log(f"⚠️ 提权重启失败：{e}")
+
+        # Let the context/tray menu finish closing before showing Windows UAC secure desktop
+        QtCore.QTimer.singleShot(60, _do_launch)
+
+    def _on_stop_clicked(self):
+        self.overlay.clear_annotations()
+        if self.worker.active_lanes_count or self.orb.state in ("acting", "speaking", "user_speaking"):
+            self.worker.trigger_stop()
+        else:
+            self.set_session_active(False)
+
+    def _on_state(self, st: str, cap: str):
+        self.orb.state = st
+        self.overlay.set_state(st)
+        if cap:
+            self._on_caption(cap)
+
+    def _on_partial(self, cap: str):
+        """Update ONLY floating pill quietly during live partial speech — ZERO console log spam!"""
+        full = cap.strip()
+        short = full if len(full) <= 22 else (full[:21] + "…")
+        self.status_lbl.setText(short)
+        self.pill.adjustSize()
+
+    def _on_caption(self, cap: str):
+        full = cap.strip()
+        short = full if len(full) <= 22 else (full[:21] + "…")
+        self.status_lbl.setText(short)
+        self.status_lbl.setToolTip(full)
+        self.pill.adjustSize()
+        self.console.append_log(full)
+
+    def _on_rms(self, r: float):
+        self.orb.rms = r
+        self.overlay.set_rms(r)
+
+    def _on_approval(self, summary: str):
+        self.approval_lbl.setText(f"确认：{summary[:20]}？")
+        self.approval_bar.show()
+        self._sync_height_only()
+        self.console.append_log(f"[安全确认] {summary}")
+
+    def _hide_approval(self):
+        self.approval_bar.hide()
+        self._sync_height_only()
+
+    def _decide(self, ok: bool):
+        self._hide_approval()
+        if IS_MAC and ok:
+            mac.native("dismiss")
+        self.worker.enqueue({"type": "approval_decision", "approved": ok})
+
+
+def client_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="QwenDive (千跃) — Full-Duplex Edge-Speech + Qwen4 Desktop Co-Pilot")
+    ap.add_argument(
+        "--server",
+        default=os.environ.get("QWENDIVE_SERVER", "wss://127.0.0.1:8151/ws/skydive-native"),
+        help="Gateway WebSocket URL (or set QWENDIVE_SERVER in .env)",
+    )
+    ap.add_argument(
+        "--token",
+        default=os.environ.get("QWENDIVE_TOKEN", "qwendive-dev-token"),
+        help="Shared gateway auth token (or set QWENDIVE_TOKEN in .env)",
+    )
+    ap.add_argument("--wake", action="store_true", help="Wake immediately instead of starting in tray standby")
+    ap.add_argument("--display", default="", help="Optional X11 DISPLAY override on Linux (e.g. :1 or :2 for Xephyr sandbox)")
+    ap.add_argument("--models-dir", default="", help="Override local edge ONNX models directory (preserved across UAC)")
+    ap.add_argument("--max-lanes", type=int, default=0, help="Override max concurrent full-duplex lanes")
+    ap.add_argument("--admin", action="store_true", help="Request Windows UAC elevation if not already Administrator")
+    return ap
+
+
+def main() -> None:
+    args = client_parser().parse_args()
+
+    if args.display and IS_LINUX:
+        os.environ["DISPLAY"] = args.display
+    if args.models_dir:
+        os.environ["QWENDIVE_MODELS_DIR"] = args.models_dir
+    if args.max_lanes > 0:
+        os.environ["QWENDIVE_MAX_LANES"] = str(args.max_lanes)
+    if args.admin and IS_WIN and not is_client_admin():
+        cmd_parts = [str(Path(__file__).resolve()), "--server", args.server, "--token", args.token]
+        if args.wake:
+            cmd_parts.append("--wake")
+        if os.environ.get("QWENDIVE_MODELS_DIR"):
+            cmd_parts += ["--models-dir", os.environ["QWENDIVE_MODELS_DIR"]]
+        if os.environ.get("QWENDIVE_MAX_LANES"):
+            cmd_parts += ["--max-lanes", os.environ["QWENDIVE_MAX_LANES"]]
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, subprocess.list2cmdline(cmd_parts), str(Path.cwd()), 1
+        )
+        if rc > 32:
+            sys.exit(0)
+
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
+    app = QtWidgets.QApplication(sys.argv)
+    app.setWindowIcon(make_qwendive_tray_icon(active=False))
+    app.setQuitOnLastWindowClosed(False)
+
+    overlay = QwenDiveOverlay()
+    worker = QwenDiveWorker(args.server, args.token, overlay)
+    head = QwenDiveHeadUnit(worker, overlay)
+    app.aboutToQuit.connect(worker.shutdown)
+    app.aboutToQuit.connect(WIN_OCR.close)
+    # Pre-warm native Windows WinRT OCR worker quietly in background so first `click_text` is fast
+    threading.Thread(target=WIN_OCR._ensure_started, daemon=True).start()
+
+    worker.start()
+    if args.wake:
+        head.set_session_active(True)
+    else:
+        overlay.hide()
+        head.hide()
+        tray_msg = (
+            "首次使用请右键右下角云朵图标 →「⚙️ 可视化配置中心」填入百炼 API Key 或服务器地址，无需手动改 .env。"
+            if "your_server_host" in args.server.lower()
+            else "默认已关麦关屏（0隐私占用）。左键单击右下角云朵图标唤醒，右键可打开「⚙️ 可视化配置中心」。"
+        )
+        head.tray.showMessage(
+            "QwenDive (千跃) 已在右下角待机",
+            tray_msg,
+            QtWidgets.QSystemTrayIcon.Information,
+            4000,
+        )
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
